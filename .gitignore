@@ -1,0 +1,19 @@
+ARCHITECTURE.md
+
+# Dependencies & Build Outputs
+node_modules/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Test & Playwright Artifacts
+coverage/
+test-results/
+playwright-report/
+blob-report/
+
+# OS & Editor
+.DS_Store
+*.log
+npm-debug.log*

@@ -1,0 +1,341 @@
+import { expect, test } from '@playwright/test';
+
+interface EngineHandle {
+  renderFrame: () => Promise<{
+    width: number;
+    height: number;
+    dispatchedPasses: number;
+    canvasColorSpace: string;
+    exportProfile: string;
+    diagnosticsByNode: Record<string, Array<{ severity: string; message: string }>>;
+    displayTexture: unknown;
+    sceneLinearTexture: unknown;
+  } | null>;
+  getExecutor: () => {
+    readbackTexture: (tex: unknown) => Promise<Float32Array>;
+    pool: { getStats: () => { totalAllocated: number; liveCheckedOut: number; recycleHits: number } };
+  } | null;
+  getLastExecution: () => {
+    width: number;
+    height: number;
+    dispatchedPasses: number;
+    canvasColorSpace: string;
+    exportProfile: string;
+    diagnosticsByNode: Record<string, Array<{ severity: string; message: string }>>;
+    displayTexture: unknown;
+    sceneLinearTexture: unknown;
+  } | null;
+  loadDecodedImage: (img: {
+    width: number;
+    height: number;
+    data: Float32Array;
+    format: 'png' | 'tiff';
+    bitDepth: 8 | 16 | 32;
+    channels: number;
+    isFloat: boolean;
+    fileName?: string;
+  }, idt?: string) => void;
+  exportStill: (
+    opts: { format: 'png16' | 'tiff16' | 'tiff32f'; colorSpace: 'display' | 'acescg' | 'aces2065_1' },
+    triggerDownload?: boolean,
+  ) => Promise<{ bytes: Uint8Array; fileName: string; mimeType: string }>;
+}
+
+test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
+  test('compiles and executes all 5 DCTLs (Primera Suite + OpenDRT) with GPU pixel verification and exports', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+
+    // Wait for WebGPU engine + initial frame to finish
+    await page.waitForFunction(
+      () => {
+        const eng = (window as unknown as { __PRIMERA_ENGINE__?: EngineHandle }).__PRIMERA_ENGINE__;
+        return Boolean(eng && eng.getLastExecution());
+      },
+      null,
+      { timeout: 25_000 },
+    );
+
+    // Confirm zero compiler or WGSL errors on initial boot (Primera + OpenDRT)
+    // AND verify step wedge is strictly monotonic across all 13 stops (regression check for Metal atan2(0,0) NaN!)
+    const initialCheck = await page.evaluate(async () => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      const exec = eng.getLastExecution()!;
+      const disp = await eng.getExecutor()!.readbackTexture(exec.displayTexture);
+      const wedgeSamples: number[] = [];
+      const sampleY = 40;
+      for (let step = 0; step < 13; step++) {
+        const sampleX = Math.floor(((step + 0.5) / 13) * exec.width);
+        const idx = (sampleY * exec.width + sampleX) * 4;
+        wedgeSamples.push(disp[idx]!);
+      }
+      return {
+        diags: exec.diagnosticsByNode ?? {},
+        wedgeSamples,
+      };
+    });
+    for (const [nodeId, diags] of Object.entries(initialCheck.diags)) {
+      const errs = diags.filter((d) => d.severity === 'error');
+      expect(errs, `Errors on node ${nodeId}`).toEqual([]);
+    }
+    // Every stop in the 13-stop wedge must be finite and monotonically non-decreasing (no NaN dropouts!)
+    for (let i = 0; i < initialCheck.wedgeSamples.length; i++) {
+      expect(Number.isFinite(initialCheck.wedgeSamples[i])).toBe(true);
+      if (i > 0) {
+        expect(initialCheck.wedgeSamples[i]).toBeGreaterThanOrEqual(
+          initialCheck.wedgeSamples[i - 1]! - 1e-4,
+        );
+      }
+    }
+    // Bar 6 (0 stops = exact 0.18 mid-grey) must be ~0.3867, NOT black/NaN!
+    expect(initialCheck.wedgeSamples[6]).toBeCloseTo(0.3867, 2);
+
+    // Capture screenshot of initial Studio UI (Calibration ACEScg still + Primera + OpenDRT + Parade Scope)
+    await page.screenshot({ path: 'test-results/studio-initial.png' });
+
+    // Verify zero off-screen clipping of the lower dock (Node Graph & Scopes) across compact & desktop heights
+    for (const size of [
+      { width: 1280, height: 720 },
+      { width: 1440, height: 900 },
+    ]) {
+      await page.setViewportSize(size);
+      await page.waitForTimeout(150);
+      const layout = await page.evaluate(() => {
+        const dock = document.querySelector('.studio-dock')?.getBoundingClientRect();
+        const vp = document.querySelector('.viewport-canvas-wrap')?.getBoundingClientRect();
+        const scopes = document.querySelector('.scopes-canvas-wrap')?.getBoundingClientRect();
+        return {
+          innerH: window.innerHeight,
+          dockBottom: dock?.bottom ?? 0,
+          dockHeight: dock?.height ?? 0,
+          vpHeight: vp?.height ?? 0,
+          scopesHeight: scopes?.height ?? 0,
+        };
+      });
+      expect(layout.dockBottom).toBeLessThanOrEqual(layout.innerH + 1);
+      expect(layout.dockHeight).toBeGreaterThanOrEqual(185);
+      expect(layout.scopesHeight).toBeGreaterThanOrEqual(150);
+      expect(layout.vpHeight).toBeGreaterThanOrEqual(200);
+    }
+
+    // Verify draggable bottom dock splitter & right inspector rail splitter
+    const dockSep = page.getByRole('separator', { name: 'Resize bottom dock' });
+    const dockBox = (await dockSep.boundingBox())!;
+    const beforeDockH = await page.evaluate(
+      () => document.querySelector('.studio-dock')!.getBoundingClientRect().height,
+    );
+    await page.mouse.move(dockBox.x + dockBox.width / 2, dockBox.y + dockBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(dockBox.x + dockBox.width / 2, dockBox.y - 100, { steps: 6 });
+    await page.mouse.up();
+    const afterDockH = await page.evaluate(
+      () => document.querySelector('.studio-dock')!.getBoundingClientRect().height,
+    );
+    expect(afterDockH).toBeGreaterThan(beforeDockH + 70);
+
+    const inspSep = page.getByRole('separator', { name: 'Resize inspector panel' });
+    const inspBox = (await inspSep.boundingBox())!;
+    const beforeInspW = await page.evaluate(
+      () => document.querySelector('.inspector-pane')!.getBoundingClientRect().width,
+    );
+    await page.mouse.move(inspBox.x + inspBox.width / 2, inspBox.y + inspBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(inspBox.x - 90, inspBox.y + inspBox.height / 2, { steps: 6 });
+    await page.mouse.up();
+    const afterInspW = await page.evaluate(
+      () => document.querySelector('.inspector-pane')!.getBoundingClientRect().width,
+    );
+    expect(afterInspW).toBeGreaterThan(beforeInspW + 60);
+
+    await page.screenshot({ path: 'test-results/studio-resized-panes.png' });
+
+    // Double-click splitters to reset back to defaults cleanly
+    await dockSep.dblclick();
+    await inspSep.dblclick();
+
+    // Cycle through all 4 Primera Suite tools + all 4 GPU scope modes
+    for (const [presetBtn, scopeBtn] of [
+      ['Hue', 'Vectorscope'],
+      ['Split', 'Waveform'],
+      ['Skin', 'Histogram'],
+      ['Primera', 'Parade'],
+    ] as const) {
+      await page.getByRole('button', { name: presetBtn, exact: true }).click();
+      await page.getByRole('button', { name: scopeBtn, exact: true }).click();
+
+      const execInfo = await page.evaluate(async () => {
+        const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+        const res = await eng.renderFrame();
+        return {
+          diags: res?.diagnosticsByNode ?? {},
+          width: res?.width ?? 0,
+          height: res?.height ?? 0,
+        };
+      });
+
+      expect(execInfo.width).toBe(1280);
+      expect(execInfo.height).toBe(720);
+      for (const [nodeId, diags] of Object.entries(execInfo.diags)) {
+        const errs = diags.filter((d) => d.severity === 'error');
+        expect(errs, `Errors after switching to ${presetBtn} on node ${nodeId}`).toEqual([]);
+      }
+    }
+
+    // Switch to PrimeraSkin with 37-tap Soften + Show Mask + Legend to verify __TEXTURE__ / _tex2D in real WebGPU
+    await page.getByRole('button', { name: 'Skin', exact: true }).click();
+    await page.getByLabel('Soften', { exact: true }).fill('0.6');
+    await page.getByLabel('Show Mask').check();
+    await page.getByLabel('Legend').check();
+    await page.evaluate(async () => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      await eng.renderFrame();
+    });
+    await page.screenshot({ path: 'test-results/studio-primeraskin-mask.png' });
+
+    // Switch back to Primera and run exact numerical GPU pixel verification on a controlled 64x64 ACEScg 32f patch image
+    await page.getByRole('button', { name: 'Primera', exact: true }).click();
+
+    const pixelChecks = await page.evaluate(async () => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      const w = 64;
+      const h = 64;
+      const data = new Float32Array(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        // Left half: exact 0.18 ACEScg mid-grey; Right half: 4.0 HDR linear highlight
+        const x = i % w;
+        const v = x < 32 ? 0.18 : 4.0;
+        data[i * 4 + 0] = v;
+        data[i * 4 + 1] = v;
+        data[i * 4 + 2] = v;
+        data[i * 4 + 3] = 1.0;
+      }
+      eng.loadDecodedImage(
+        {
+          width: w,
+          height: h,
+          data,
+          format: 'tiff',
+          bitDepth: 32,
+          channels: 4,
+          isFloat: true,
+          fileName: 'patch_64.tif',
+        },
+        'acescg',
+      );
+
+      const exec0 = await eng.renderFrame();
+      const executor = eng.getExecutor()!;
+      const scene0 = await executor.readbackTexture(exec0!.sceneLinearTexture);
+      const disp0 = await executor.readbackTexture(exec0!.displayTexture);
+
+      // Verify full-res 16-bit PNG display export and 32-bit float ACEScg export
+      const pngExport = await eng.exportStill(
+        { format: 'png16', colorSpace: 'display' },
+        false,
+      );
+      const tiff32Export = await eng.exportStill(
+        { format: 'tiff32f', colorSpace: 'acescg' },
+        false,
+      );
+
+      // Verify PNG magic + cICP chunk presence
+      const pngMagicOk =
+        pngExport.bytes[0] === 0x89 &&
+        pngExport.bytes[1] === 0x50 &&
+        pngExport.bytes[2] === 0x4e &&
+        pngExport.bytes[3] === 0x47;
+      const pngTextHeader = new TextDecoder('latin1').decode(
+        pngExport.bytes.slice(0, 128),
+      );
+      const hasCicp = pngTextHeader.includes('cICP');
+
+      // Verify TIFF magic (`II*\0`)
+      const tiffMagicOk =
+        tiff32Export.bytes[0] === 0x49 &&
+        tiff32Export.bytes[1] === 0x49 &&
+        tiff32Export.bytes[2] === 0x2a &&
+        tiff32Export.bytes[3] === 0x00;
+
+      const poolStats = executor.pool.getStats();
+
+      return {
+        midSceneRgb: [scene0[0]!, scene0[1]!, scene0[2]!],
+        hdrSceneRgb: [scene0[40 * 4]!, scene0[40 * 4 + 1]!, scene0[40 * 4 + 2]!],
+        midDispRgb: [disp0[0]!, disp0[1]!, disp0[2]!],
+        hdrDispRgb: [disp0[40 * 4]!, disp0[40 * 4 + 1]!, disp0[40 * 4 + 2]!],
+        pngMagicOk,
+        hasCicp,
+        tiffMagicOk,
+        pngSize: pngExport.bytes.byteLength,
+        tiffSize: tiff32Export.bytes.byteLength,
+        poolStats,
+      };
+    });
+
+    // 1. Neutral Primera round-trip preserves 0.18 ACEScg mid-grey & 4.0 HDR highlights
+    expect(pixelChecks.midSceneRgb[0]).toBeCloseTo(0.18, 3);
+    expect(pixelChecks.midSceneRgb[1]).toBeCloseTo(0.18, 3);
+    expect(pixelChecks.midSceneRgb[2]).toBeCloseTo(0.18, 3);
+    expect(pixelChecks.hdrSceneRgb[0]).toBeCloseTo(4.0, 2);
+
+    // 2. OpenDRT Standard + sRGB Display (Bright Surround tn_su=2) maps 0.18 ACEScg mid-grey -> ~0.123 linear -> ~0.3867 piece-wise sRGB
+    expect(pixelChecks.midDispRgb[0]).toBeCloseTo(0.3867, 2);
+    expect(pixelChecks.midDispRgb[0]).toBeCloseTo(pixelChecks.midDispRgb[1]!, 3);
+    expect(pixelChecks.midDispRgb[0]).toBeCloseTo(pixelChecks.midDispRgb[2]!, 3);
+
+    // 3. OpenDRT compresses 4.0 linear highlight smoothly below 1.0 without clipping to >1 or NaN
+    expect(pixelChecks.hdrDispRgb[0]).toBeGreaterThan(0.75);
+    expect(pixelChecks.hdrDispRgb[0]).toBeLessThanOrEqual(1.0);
+
+    // 4. Exports are valid 16-bit PNG (with cICP color tag) and 32-bit float TIFF
+    expect(pixelChecks.pngMagicOk).toBe(true);
+    expect(pixelChecks.hasCicp).toBe(true);
+    expect(pixelChecks.tiffMagicOk).toBe(true);
+    expect(pixelChecks.pngSize).toBeGreaterThan(100);
+    expect(pixelChecks.tiffSize).toBeGreaterThan(64 * 64 * 12);
+
+    // 5. Texture pool actively recycles textures
+    expect(pixelChecks.poolStats.recycleHits).toBeGreaterThan(0);
+
+    // 6. Test Exposure +1 stop in Primera doubles linear 0.18 -> 0.36
+    await page.getByLabel('Exposure Stops value').fill('1');
+    const expCheck = await page.evaluate(async () => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      const exec = await eng.renderFrame();
+      const scene = await eng.getExecutor()!.readbackTexture(exec!.sceneLinearTexture);
+      return {
+        midAfterPlus1Stop: scene[0]!,
+        dispatchedPasses: exec!.dispatchedPasses,
+      };
+    });
+    expect(expCheck.midAfterPlus1Stop).toBeCloseTo(0.36, 2);
+
+    // 7. Dirty-subtree check: switching OpenDRT Look Preset must skip upstream IDT & Primera passes
+    await page.getByLabel('OpenDRT Look Preset').selectOption('6'); // Umbra
+    const dirtyCheck = await page.evaluate(async () => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      const exec = await eng.renderFrame();
+      return { dispatchedPasses: exec!.dispatchedPasses };
+    });
+    // Should only re-run OpenDRT + TRC (<= 2 passes; 0 if already rendered by rAF before evaluate!)
+    expect(dirtyCheck.dispatchedPasses).toBeLessThanOrEqual(2);
+
+    // 8. Verify zero console errors & zero uncaught page errors throughout entire session
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+});
