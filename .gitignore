@@ -18,3 +18,4 @@ blob-report/
 .DS_Store
 *.log
 npm-debug.log*
+.env*.local
