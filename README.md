@@ -25,7 +25,7 @@ Primera Web enforces a scene-referred pipeline from input to display output.
 
 - **Input Device Transforms (IDTs):** 14 built-in IDTs cover Display/Stills (`sRGB`, `Display P3`, `Rec.709`, `Linear sRGB`), ACES/DI (`ACES2065-1`, `ACEScg`, `ACEScct`, `DaVinci Wide Gamut`), and Camera Log (`ARRI LogC3`, `ARRI LogC4`, `RED Log3G10`, `Sony S-Log3`, `Panasonic V-Log`, `Apple Log`).
 - **Color Space Conversion:** The engine inserts exact analytical transforms between `ACES2065-1`, `ACEScg`, `ACEScct`, `DWG Linear`, and `DaVinci Intermediate` at node boundaries.
-- **OpenDRT Picture Formation:** The output node wraps Jed Smith's outstanding [OpenDRT DCTL] (https://github.com/jedypod/open-display-transform) for picture formulation. It locks input gamut and OETF settings to the active color space.
+- **OpenDRT Picture Formation:** The output node wraps Jed Smith's outstanding OpenDRT DCTL (https://github.com/jedypod/open-display-transform) for picture formulation. This DCTL is licensed under GPLv3 and therefore Primera Web is also GPLv3. It locks input gamut and OETF settings to the active color space.
 - **macOS ColorSync TRC Option:** An optional compute pass converts pure power output to the IEC piece-wise sRGB curve. This pass gives consistent browser and Preview output.
 
 ### 3D LUT Node and GPU `.cube` Export
