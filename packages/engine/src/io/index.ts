@@ -1,3 +1,4 @@
+import { decodeExrImage, encodeExrImage, EXR_MAGIC } from './exr.ts';
 import { decodePngImage, encodePng16 } from './png.ts';
 import { decodeTiffImage, encodeTiffImage } from './tiff.ts';
 import type { DecodedImage } from './types.ts';
@@ -5,6 +6,12 @@ import type { DecodedImage } from './types.ts';
 export * from './types.ts';
 export { decodePngImage, encodePng16 } from './png.ts';
 export { decodeTiffImage, encodeTiffImage } from './tiff.ts';
+export {
+  decodeExrImage,
+  encodeExrImage,
+  floatToHalf,
+  halfToFloat,
+} from './exr.ts';
 export {
   encodeCubeLut,
   evaluateCubeLutCpu,
@@ -53,7 +60,17 @@ export function decodeStillImage(
     return decodeTiffImage(bytes, fileName);
   }
 
+  // OpenEXR magic: 76 2F 31 01
+  if (
+    bytes[0] === EXR_MAGIC[0] &&
+    bytes[1] === EXR_MAGIC[1] &&
+    bytes[2] === EXR_MAGIC[2] &&
+    bytes[3] === EXR_MAGIC[3]
+  ) {
+    return decodeExrImage(bytes, fileName);
+  }
+
   throw new Error(
-    `Unsupported still image format${fileName ? ` ("${fileName}")` : ''}. Phase 1 supports 8/16-bit PNG and 8/16-bit integer or 32-bit float TIFF.`,
+    `Unsupported still image format${fileName ? ` ("${fileName}")` : ''}. Supported formats: 8/16-bit PNG, 8/16-bit integer or 32-bit float TIFF, and 16-bit half / 32-bit float OpenEXR.`,
   );
 }

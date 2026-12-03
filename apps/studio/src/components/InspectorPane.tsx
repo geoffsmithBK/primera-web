@@ -515,8 +515,8 @@ export function InspectorPane() {
         {node.type === 'source' && (
           <p className="inspector-empty">
             Configure the Input Device Transform (IDT) and scene-referred timeline
-            working space in the top bar. Drop any 8/16-bit PNG or 16-bit/32-bit
-            float TIFF onto the viewport to ingest without 8-bit crushing.
+            working space in the top bar. Drop any 8/16-bit PNG, 16-bit/32-bit
+            float TIFF, or 16f/32f OpenEXR onto the viewport to ingest without 8-bit crushing.
           </p>
         )}
       </div>

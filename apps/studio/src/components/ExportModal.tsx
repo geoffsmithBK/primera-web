@@ -27,6 +27,8 @@ export function ExportModal({ open, onClose }: ExportModalProps) {
   const [colorSpace, setColorSpace] =
     useState<ExportStillOptions['colorSpace']>('display');
   const [compressTiff, setCompressTiff] = useState(false);
+  const [exrCompression, setExrCompression] =
+    useState<NonNullable<ExportStillOptions['exrCompression']>>('zip');
 
   // .cube LUT export state
   const [lutSize, setLutSize] = useState<17 | 33 | 65>(33);
@@ -50,6 +52,7 @@ export function ExportModal({ open, onClose }: ExportModalProps) {
   if (!open) return null;
 
   const isSceneReferred = colorSpace !== 'display';
+  const isExr = format === 'exr16f' || format === 'exr32f';
   const hasSpatialDctlActive = graph.nodes.some(
     (n) => n.type === 'dctl' && !n.bypass && n.dctlId === 'primera_skin',
   );
@@ -59,11 +62,15 @@ export function ExportModal({ open, onClose }: ExportModalProps) {
     setStatus(null);
     setWarning(null);
     try {
-      const effectiveFormat = isSceneReferred ? 'tiff32f' : format;
+      const effectiveFormat =
+        isSceneReferred && (format === 'png16' || format === 'tiff16')
+          ? 'exr16f'
+          : format;
       const res = await studioController.exportStill({
         format: effectiveFormat,
         colorSpace,
         compressTiff,
+        exrCompression,
       });
       setStatus(
         `Exported ${res.fileName} (${(res.bytes.byteLength / (1024 * 1024)).toFixed(2)} MB)`,
@@ -153,7 +160,11 @@ export function ExportModal({ open, onClose }: ExportModalProps) {
                 onChange={(e) => {
                   const next = e.target.value as ExportStillOptions['colorSpace'];
                   setColorSpace(next);
-                  if (next !== 'display') setFormat('tiff32f');
+                  if (next !== 'display' && (format === 'png16' || format === 'tiff16')) {
+                    setFormat('exr16f');
+                  } else if (next === 'display' && (format === 'exr16f' || format === 'exr32f')) {
+                    setFormat('png16');
+                  }
                 }}
               >
                 <option value="display">
@@ -161,10 +172,10 @@ export function ExportModal({ open, onClose }: ExportModalProps) {
                   {renderStats.exportProfile === 'display-p3' ? 'Display P3' : 'sRGB'})
                 </option>
                 <option value="acescg">
-                  Scene-Referred Linear ACEScg (Pre-OpenDRT, 32f TIFF)
+                  Scene-Referred Linear ACEScg (Pre-OpenDRT)
                 </option>
                 <option value="aces2065_1">
-                  Scene-Referred Linear ACES2065-1 AP0 (Pre-OpenDRT, 32f TIFF)
+                  Scene-Referred Linear ACES2065-1 AP0 (Pre-OpenDRT)
                 </option>
               </select>
             </label>
@@ -173,19 +184,47 @@ export function ExportModal({ open, onClose }: ExportModalProps) {
               <span>File Format</span>
               <select
                 className="select-input select-full"
-                value={isSceneReferred ? 'tiff32f' : format}
-                disabled={isSceneReferred}
+                value={format}
                 onChange={(e) =>
                   setFormat(e.target.value as ExportStillOptions['format'])
                 }
               >
-                <option value="png16">16-bit PNG (with sRGB / Display P3 cICP)</option>
-                <option value="tiff16">16-bit Integer TIFF</option>
+                {!isSceneReferred && (
+                  <>
+                    <option value="png16">16-bit PNG (with sRGB / Display P3 cICP)</option>
+                    <option value="tiff16">16-bit Integer TIFF</option>
+                  </>
+                )}
+                <option value="exr16f">
+                  16-bit Half-Float OpenEXR (ACES / VFX Standard)
+                </option>
+                <option value="exr32f">
+                  32-bit Float OpenEXR (Full Precision)
+                </option>
                 <option value="tiff32f">32-bit IEEE Float TIFF (unclamped)</option>
               </select>
             </label>
 
-            {(format !== 'png16' || isSceneReferred) && (
+            {isExr && (
+              <label className="export-field">
+                <span>OpenEXR Compression</span>
+                <select
+                  className="select-input select-full"
+                  value={exrCompression}
+                  onChange={(e) =>
+                    setExrCompression(
+                      e.target.value as NonNullable<ExportStillOptions['exrCompression']>,
+                    )
+                  }
+                >
+                  <option value="zip">ZIP (16-scanline Lossless · Recommended)</option>
+                  <option value="zips">ZIPS (Single-scanline Lossless)</option>
+                  <option value="none">Uncompressed (SMPTE ST 2065-4 ACES)</option>
+                </select>
+              </label>
+            )}
+
+            {(format === 'tiff16' || format === 'tiff32f') && (
               <label className="export-check">
                 <input
                   type="checkbox"

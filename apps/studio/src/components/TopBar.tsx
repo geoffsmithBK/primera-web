@@ -68,7 +68,7 @@ export function TopBar({ onOpenExport }: TopBarProps) {
         <input
           ref={fileInputRef}
           type="file"
-          accept=".png,.tif,.tiff,.dctl,.cube"
+          accept=".png,.tif,.tiff,.exr,.dctl,.cube"
           style={{ display: 'none' }}
           onChange={async (e) => {
             const file = e.target.files?.[0];
@@ -85,7 +85,7 @@ export function TopBar({ onOpenExport }: TopBarProps) {
         <button
           className="btn btn-secondary"
           onClick={() => fileInputRef.current?.click()}
-          title="Open 8/16-bit PNG, 16-bit/32-bit float TIFF, custom .dctl, or .cube LUT"
+          title="Open PNG, TIFF, OpenEXR (.exr), custom .dctl, or .cube LUT"
         >
           Open Still / LUT
         </button>

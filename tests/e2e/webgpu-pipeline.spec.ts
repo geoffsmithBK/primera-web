@@ -35,8 +35,19 @@ interface EngineHandle {
     isFloat: boolean;
     fileName?: string;
   }, idt?: string) => void;
+  loadImageBytes: (bytes: Uint8Array, fileName: string) => Promise<{
+    width: number;
+    height: number;
+    format: string;
+    bitDepth: number;
+    exrColorSpaceHint?: string;
+  }>;
   exportStill: (
-    opts: { format: 'png16' | 'tiff16' | 'tiff32f'; colorSpace: 'display' | 'acescg' | 'aces2065_1' },
+    opts: {
+      format: 'png16' | 'tiff16' | 'tiff32f' | 'exr16f' | 'exr32f';
+      colorSpace: 'display' | 'acescg' | 'aces2065_1';
+      exrCompression?: 'zip' | 'zips' | 'none';
+    },
     triggerDownload?: boolean,
   ) => Promise<{ bytes: Uint8Array; fileName: string; mimeType: string }>;
   exportCubeLut: (
@@ -271,13 +282,17 @@ test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
       const scene0 = await executor.readbackTexture(exec0!.sceneLinearTexture);
       const disp0 = await executor.readbackTexture(exec0!.displayTexture);
 
-      // Verify full-res 16-bit PNG display export and 32-bit float ACEScg export
+      // Verify full-res 16-bit PNG display export, 32-bit float ACEScg TIFF, and 16-bit half-float ACES2065-1 EXR
       const pngExport = await eng.exportStill(
         { format: 'png16', colorSpace: 'display' },
         false,
       );
       const tiff32Export = await eng.exportStill(
         { format: 'tiff32f', colorSpace: 'acescg' },
+        false,
+      );
+      const exr16Export = await eng.exportStill(
+        { format: 'exr16f', colorSpace: 'aces2065_1', exrCompression: 'zip' },
         false,
       );
 
@@ -299,6 +314,32 @@ test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
         tiff32Export.bytes[2] === 0x2a &&
         tiff32Export.bytes[3] === 0x00;
 
+      // Verify OpenEXR magic (`76 2F 31 01`) and round-trip re-ingest with AP0 auto-detection
+      const exrMagicOk =
+        exr16Export.bytes[0] === 0x76 &&
+        exr16Export.bytes[1] === 0x2f &&
+        exr16Export.bytes[2] === 0x31 &&
+        exr16Export.bytes[3] === 0x01;
+      const redecodedExr = await eng.loadImageBytes(exr16Export.bytes, exr16Export.fileName);
+      const exrRoundTripExec = await eng.renderFrame();
+      const exrScene = await executor.readbackTexture(exrRoundTripExec!.sceneLinearTexture);
+
+      // Restore ACEScg patch for downstream tests
+      eng.loadDecodedImage(
+        {
+          width: w,
+          height: h,
+          data,
+          format: 'tiff',
+          bitDepth: 32,
+          channels: 4,
+          isFloat: true,
+          fileName: 'patch_64.tif',
+        },
+        'acescg',
+      );
+      await eng.renderFrame();
+
       const poolStats = executor.pool.getStats();
 
       return {
@@ -309,6 +350,11 @@ test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
         pngMagicOk,
         hasCicp,
         tiffMagicOk,
+        exrMagicOk,
+        exrFormat: redecodedExr.format,
+        exrHint: redecodedExr.exrColorSpaceHint,
+        exrMidRgb: [exrScene[0]!, exrScene[1]!, exrScene[2]!],
+        exrHdrRgb: [exrScene[40 * 4]!, exrScene[40 * 4 + 1]!, exrScene[40 * 4 + 2]!],
         pngSize: pngExport.bytes.byteLength,
         tiffSize: tiff32Export.bytes.byteLength,
         poolStats,
@@ -330,10 +376,15 @@ test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
     expect(pixelChecks.hdrDispRgb[0]).toBeGreaterThan(0.75);
     expect(pixelChecks.hdrDispRgb[0]).toBeLessThanOrEqual(1.0);
 
-    // 4. Exports are valid 16-bit PNG (with cICP color tag) and 32-bit float TIFF
+    // 4. Exports are valid 16-bit PNG (with cICP color tag), 32-bit float TIFF, and 16-bit half-float ACES2065-1 EXR
     expect(pixelChecks.pngMagicOk).toBe(true);
     expect(pixelChecks.hasCicp).toBe(true);
     expect(pixelChecks.tiffMagicOk).toBe(true);
+    expect(pixelChecks.exrMagicOk).toBe(true);
+    expect(pixelChecks.exrFormat).toBe('exr');
+    expect(pixelChecks.exrHint).toBe('aces2065_1');
+    expect(pixelChecks.exrMidRgb[0]).toBeCloseTo(0.18, 2);
+    expect(pixelChecks.exrHdrRgb[0]).toBeCloseTo(4.0, 1);
     expect(pixelChecks.pngSize).toBeGreaterThan(100);
     expect(pixelChecks.tiffSize).toBeGreaterThan(64 * 64 * 12);
 

@@ -172,7 +172,7 @@ export function ViewportPane({ canvasRef }: ViewportPaneProps) {
 
         {isDragOver && (
           <div className="drop-banner">
-            Drop 8/16-bit PNG, 16-bit/32-bit float TIFF, .dctl, or .cube LUT
+            Drop PNG, TIFF, OpenEXR (.exr), .dctl, or .cube LUT
           </div>
         )}
 
@@ -236,7 +236,7 @@ export function ViewportPane({ canvasRef }: ViewportPaneProps) {
             </>
           ) : (
             <span className="probe-hint">
-              Drop PNG/TIFF/DCTL/CUBE · Scroll zoom · Drag pan
+              Drop PNG/TIFF/EXR/DCTL/CUBE · Scroll zoom · Drag pan
             </span>
           )}
         </div>

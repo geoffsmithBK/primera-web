@@ -8,6 +8,7 @@ import { initDctlParser } from '@primera/dctl-wgsl';
 import {
   DagExecutor,
   decodeStillImage,
+  encodeExrImage,
   encodePng16,
   encodeTiffImage,
   GpuScopesRenderer,
@@ -33,9 +34,10 @@ import { generateCalibrationStill } from '../presets.ts';
 import { useGradingStore } from '../store/gradingStore.ts';
 
 export interface ExportStillOptions {
-  format: 'png16' | 'tiff16' | 'tiff32f';
+  format: 'png16' | 'tiff16' | 'tiff32f' | 'exr16f' | 'exr32f';
   colorSpace: 'display' | 'acescg' | 'aces2065_1';
   compressTiff?: boolean;
+  exrCompression?: 'zip' | 'zips' | 'none';
 }
 
 /**
@@ -265,8 +267,18 @@ export class StudioRenderController {
     this.executor.uploadSourceImage(image);
     const store = useGradingStore.getState();
 
+    const exrSuggestedIdt: IdtId | undefined =
+      image.exrColorSpaceHint === 'aces2065_1'
+        ? 'aces2065_1'
+        : image.exrColorSpaceHint === 'acescg'
+          ? 'acescg'
+          : image.exrColorSpaceHint === 'linear_srgb'
+            ? 'linear_srgb'
+            : undefined;
+
     const idt: IdtId =
       suggestedIdt ??
+      exrSuggestedIdt ??
       (image.isFloat
         ? 'acescg'
         : image.colorProfileHint === 'display-p3'
@@ -386,7 +398,7 @@ export class StudioRenderController {
     }
 
     const baseName = (state.imageMeta?.fileName ?? 'primera_grade').replace(
-      /\.(png|tif|tiff)$/i,
+      /\.(png|tif|tiff|exr)$/i,
       '',
     );
 
@@ -407,6 +419,21 @@ export class StudioRenderController {
       });
       ext = 'tif';
       mimeType = 'image/tiff';
+    } else if (options.format === 'exr16f' || options.format === 'exr32f') {
+      bytes = encodeExrImage(exec.width, exec.height, pixels, {
+        bitDepth: options.format === 'exr16f' ? 16 : 32,
+        compression: options.exrCompression ?? 'zip',
+        colorSpace:
+          options.colorSpace === 'aces2065_1'
+            ? 'aces2065_1'
+            : options.colorSpace === 'acescg'
+              ? 'acescg'
+              : exec.exportProfile === 'display-p3'
+                ? 'display_p3'
+                : 'linear_srgb',
+      });
+      ext = 'exr';
+      mimeType = 'image/x-exr';
     } else {
       bytes = encodeTiffImage(exec.width, exec.height, pixels, {
         bitDepth: 32,
@@ -416,14 +443,15 @@ export class StudioRenderController {
       mimeType = 'image/tiff';
     }
 
+    const depthTag = options.format === 'exr16f' ? '16f' : '32f';
     const spaceSuffix =
       options.colorSpace === 'display'
         ? exec.exportProfile === 'display-p3'
           ? 'DisplayP3'
           : 'sRGB'
         : options.colorSpace === 'acescg'
-          ? 'ACEScg_32f'
-          : 'ACES2065-1_32f';
+          ? `ACEScg_${depthTag}`
+          : `ACES2065-1_${depthTag}`;
     const fileName = `${baseName}_${spaceSuffix}.${ext}`;
 
     if (triggerDownload && typeof document !== 'undefined') {

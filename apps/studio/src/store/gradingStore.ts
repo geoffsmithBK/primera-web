@@ -31,7 +31,7 @@ import {
 export interface LoadedImageMeta {
   width: number;
   height: number;
-  format: 'png' | 'tiff';
+  format: 'png' | 'tiff' | 'exr';
   bitDepth: 8 | 16 | 32;
   isFloat: boolean;
   fileName: string;
