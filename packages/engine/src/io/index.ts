@@ -5,6 +5,15 @@ import type { DecodedImage } from './types.ts';
 export * from './types.ts';
 export { decodePngImage, encodePng16 } from './png.ts';
 export { decodeTiffImage, encodeTiffImage } from './tiff.ts';
+export {
+  encodeCubeLut,
+  evaluateCubeLutCpu,
+  generateIdentityLatticeRgba,
+  packCubeLutVec4,
+  parseCubeLut,
+  type EncodeCubeLutOptions,
+  type ParsedCubeLut,
+} from './cube.ts';
 
 /**
  * Auto-detect PNG or TIFF by magic bytes and decode directly into `Float32Array` RGBA

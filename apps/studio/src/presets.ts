@@ -1,9 +1,142 @@
-import type { DecodedImage } from '@primera/engine';
+import { encodeCubeLut, type DecodedImage } from '@primera/engine';
 import primeraSource from '@primera/dctl-wgsl/fixtures/primera/Primera.dctl?raw';
 import primeraHueSource from '@primera/dctl-wgsl/fixtures/primera/PrimeraHue.dctl?raw';
 import primeraSplitSource from '@primera/dctl-wgsl/fixtures/primera/PrimeraSplit.dctl?raw';
 import primeraSkinSource from '@primera/dctl-wgsl/fixtures/primera/PrimeraSkin.dctl?raw';
 import openDrtSource from '@primera/dctl-wgsl/fixtures/opendrt/OpenDRT.dctl?raw';
+
+export type LutPresetId = 'none' | 'kodak_2383' | 'bleach_bypass' | 'golden_hour';
+
+export interface LutPreset {
+  id: LutPresetId;
+  shortLabel: string;
+  label: string;
+  fileName: string | null;
+  getCubeText: () => string | null;
+}
+
+function buildProceduralCubeLut(
+  title: string,
+  size: number,
+  transform: (r: number, g: number, b: number) => [number, number, number],
+): string {
+  const data = new Float32Array(size * size * size * 3);
+  const denom = size - 1;
+  let off = 0;
+  for (let b = 0; b < size; b++) {
+    const bv = b / denom;
+    for (let g = 0; g < size; g++) {
+      const gv = g / denom;
+      for (let r = 0; r < size; r++) {
+        const rv = r / denom;
+        const [or, og, ob] = transform(rv, gv, bv);
+        data[off++] = or;
+        data[off++] = og;
+        data[off++] = ob;
+      }
+    }
+  }
+  return encodeCubeLut({ title, size, data, channels: 3, precision: 6 });
+}
+
+function clamp01(x: number): number {
+  return x < 0 ? 0 : x > 1 ? 1 : x;
+}
+
+function smoothScurve(x: number, pivot: number, strength: number): number {
+  const d = x - pivot;
+  return clamp01(x + strength * d * (1 - Math.abs(d * 2)) * 0.55);
+}
+
+const lutTextCache = new Map<LutPresetId, string>();
+
+function cachedLut(id: LutPresetId, builder: () => string): string {
+  const hit = lutTextCache.get(id);
+  if (hit) return hit;
+  const built = builder();
+  lutTextCache.set(id, built);
+  return built;
+}
+
+export const LUT_PRESETS: readonly LutPreset[] = [
+  {
+    id: 'none',
+    shortLabel: 'None',
+    label: '3D LUT (Pass-Through)',
+    fileName: null,
+    getCubeText: () => null,
+  },
+  {
+    id: 'kodak_2383',
+    shortLabel: '2383',
+    label: '2383 Print (Log)',
+    fileName: 'Primera_2383_Log.cube',
+    getCubeText: () =>
+      cachedLut('kodak_2383', () =>
+        buildProceduralCubeLut('Primera 2383 Print (Log)', 17, (r, g, b) => {
+          const luma = 0.272229 * r + 0.674082 * g + 0.053689 * b;
+          // Filmic log S-curve around 18% mid-grey in ACEScct (~0.413)
+          const cr = smoothScurve(r, 0.413, 0.36);
+          const cg = smoothScurve(g, 0.413, 0.34);
+          const cb = smoothScurve(b, 0.413, 0.38);
+          // Subtle teal shadows + warm highlights split
+          const sh = Math.pow(clamp01(1 - luma * 1.9), 2);
+          const hi = Math.pow(clamp01((luma - 0.42) * 1.7), 1.6);
+          const sr = cr - 0.014 * sh + 0.022 * hi;
+          const sg = cg + 0.004 * sh + 0.008 * hi;
+          const sb = cb + 0.018 * sh - 0.024 * hi;
+          // Mild print density saturation
+          const lm = 0.272229 * sr + 0.674082 * sg + 0.053689 * sb;
+          const sat = 1.09;
+          return [
+            clamp01(lm + (sr - lm) * sat),
+            clamp01(lm + (sg - lm) * sat),
+            clamp01(lm + (sb - lm) * sat),
+          ];
+        }),
+      ),
+  },
+  {
+    id: 'bleach_bypass',
+    shortLabel: 'Bleach',
+    label: 'Bleach Bypass (Log)',
+    fileName: 'Primera_BleachBypass_Log.cube',
+    getCubeText: () =>
+      cachedLut('bleach_bypass', () =>
+        buildProceduralCubeLut('Primera Bleach Bypass (Log)', 17, (r, g, b) => {
+          const cr = smoothScurve(r, 0.413, 0.62);
+          const cg = smoothScurve(g, 0.413, 0.62);
+          const cb = smoothScurve(b, 0.413, 0.64);
+          const lm = 0.272229 * cr + 0.674082 * cg + 0.053689 * cb;
+          const sat = 0.46;
+          return [
+            clamp01(lm + (cr - lm) * sat - 0.006),
+            clamp01(lm + (cg - lm) * sat - 0.002),
+            clamp01(lm + (cb - lm) * sat + 0.008),
+          ];
+        }),
+      ),
+  },
+  {
+    id: 'golden_hour',
+    shortLabel: 'Golden',
+    label: 'Warm Golden (Log)',
+    fileName: 'Primera_WarmGolden_Log.cube',
+    getCubeText: () =>
+      cachedLut('golden_hour', () =>
+        buildProceduralCubeLut('Primera Warm Golden (Log)', 17, (r, g, b) => {
+          const luma = 0.272229 * r + 0.674082 * g + 0.053689 * b;
+          const mid = Math.sin(clamp01(luma) * Math.PI);
+          const sh = Math.pow(clamp01(1 - luma * 2.2), 2);
+          return [
+            clamp01(r + 0.028 * mid - 0.006 * sh),
+            clamp01(g + 0.011 * mid),
+            clamp01(b - 0.026 * mid + 0.014 * sh),
+          ];
+        }),
+      ),
+  },
+];
 
 export type PrimeraPresetId =
   | 'primera'

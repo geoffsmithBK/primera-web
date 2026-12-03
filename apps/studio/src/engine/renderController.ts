@@ -1,4 +1,9 @@
-import type { IdtId } from '@primera/color';
+import {
+  getOpenDrtDisplayMeta,
+  PRIMARIES,
+  rgbToXyzMatrix,
+  type IdtId,
+} from '@primera/color';
 import { initDctlParser } from '@primera/dctl-wgsl';
 import {
   DagExecutor,
@@ -9,10 +14,19 @@ import {
   initGpuContext,
   ViewportRenderer,
   WebGpuUnsupportedError,
+  type BakeCubeLutOptions,
+  type BakeCubeLutResult,
+  type CieScopeParams,
   type DecodedImage,
+  type DisplayTransformNode,
   type ExecutionResult,
   type GpuContext,
 } from '@primera/engine';
+
+const XYZ_REC709 = rgbToXyzMatrix(PRIMARIES.rec709!);
+const XYZ_P3D65 = rgbToXyzMatrix(PRIMARIES.p3d65!);
+const XYZ_AP1 = rgbToXyzMatrix(PRIMARIES.ap1!);
+const XYZ_DWG = rgbToXyzMatrix(PRIMARIES.dwg!);
 import runtimeWasmUrl from 'web-tree-sitter/tree-sitter.wasm?url';
 import cWasmUrl from 'tree-sitter-c/tree-sitter-c.wasm?url';
 import { generateCalibrationStill } from '../presets.ts';
@@ -180,12 +194,45 @@ export class StudioRenderController {
 
       const scW = Math.max(1, this.scopeCanvas?.width ?? 1);
       const scH = Math.max(1, this.scopeCanvas?.height ?? 1);
+
+      let scopeTex = exec.displayTexture;
+      let cieParams: CieScopeParams | undefined;
+      if (state.scopeMode === 'cie1931') {
+        const outputNode = state.graph.nodes.find(
+          (n): n is DisplayTransformNode => n.type === 'display_transform',
+        );
+        const useSceneTap = state.cieSource === 'scene' || Boolean(outputNode?.bypass);
+        if (useSceneTap) {
+          scopeTex = exec.sceneLinearTexture;
+          cieParams = {
+            decodeMode: 'linear',
+            decodeGamma: 1.0,
+            rgbToXyz: state.graph.workingSpace === 'acescg' ? XYZ_AP1 : XYZ_DWG,
+            gamuts: state.cieGamuts,
+          };
+        } else {
+          const presetIdx = Math.trunc(outputNode?.params['display_encoding_preset'] ?? 1);
+          const displayMeta = getOpenDrtDisplayMeta(presetIdx);
+          const isColorSyncSrgb =
+            outputNode?.trcMode === 'colorsync_srgb' &&
+            displayMeta.openDrtPowerGamma !== null;
+          cieParams = {
+            decodeMode: isColorSyncSrgb ? 'srgb' : 'power',
+            decodeGamma: displayMeta.openDrtPowerGamma ?? 2.2,
+            rgbToXyz:
+              exec.canvasColorSpace === 'display-p3' ? XYZ_P3D65 : XYZ_REC709,
+            gamuts: state.cieGamuts,
+          };
+        }
+      }
+
       this.scopesRenderer.render(
-        exec.displayTexture,
+        scopeTex,
         state.scopeMode,
         scW,
         scH,
         state.scopeGain,
+        cieParams,
       );
 
       const elapsed = performance.now() - t0;
@@ -193,6 +240,7 @@ export class StudioRenderController {
 
       // Only update React store diagnostics/stats when changed to keep React idle
       state._setDiagnostics(exec.diagnosticsByNode);
+      state._setLutMeta(exec.lutMetaByNode);
       state._setRenderStats({
         lastDispatchedPasses: exec.dispatchedPasses,
         lastFrameMs: elapsed,
@@ -253,8 +301,17 @@ export class StudioRenderController {
       useGradingStore.getState().loadCustomDctl(file.name, text);
       return;
     }
+    if (/\.cube$/i.test(file.name)) {
+      const text = await file.text();
+      useGradingStore.getState().loadCustomCubeLut(file.name, text);
+      return;
+    }
     const buf = await file.arrayBuffer();
     await this.loadImageBytes(buf, file.name);
+  }
+
+  public loadCubeLutText(fileName: string, cubeText: string): void {
+    useGradingStore.getState().loadCustomCubeLut(fileName, cubeText);
   }
 
   public async probeAtCanvasUv(uvX: number, uvY: number): Promise<void> {
@@ -382,6 +439,51 @@ export class StudioRenderController {
     }
 
     return { bytes, fileName, mimeType };
+  }
+
+  /**
+   * Bake the active grading pipeline into a standard DaVinci Resolve / Adobe 3D `.cube` LUT
+   * by evaluating an isolated identity lattice on the GPU in `rgba32float`.
+   */
+  public async exportCubeLut(
+    options: BakeCubeLutOptions,
+    triggerDownload = true,
+  ): Promise<BakeCubeLutResult & { fileName: string; byteLength: number }> {
+    if (!this.executor) {
+      throw new Error('GPU engine not initialized');
+    }
+
+    const state = useGradingStore.getState();
+    const baseName = (state.imageMeta?.fileName ?? 'primera_grade').replace(
+      /\.(png|tif|tiff)$/i,
+      '',
+    );
+    const spaceTag = options.inputSpace.toUpperCase();
+    const kindTag = options.includeDisplayTransform ? 'ShowLUT' : 'LookLUT';
+    const title = options.title?.trim() || `${baseName} ${kindTag} (${spaceTag})`;
+
+    const baked = await this.executor.bakeCubeLut(state.graph, {
+      ...options,
+      title,
+    });
+
+    const safeBase = baseName.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const fileName = `${safeBase}_${spaceTag}_${kindTag}_${options.size}.cube`;
+    const byteLength = new TextEncoder().encode(baked.cubeText).byteLength;
+
+    if (triggerDownload && typeof document !== 'undefined') {
+      const blob = new Blob([baked.cubeText], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }
+
+    return { ...baked, fileName, byteLength };
   }
 
   public getExecutor(): DagExecutor | null {

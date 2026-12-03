@@ -39,6 +39,22 @@ interface EngineHandle {
     opts: { format: 'png16' | 'tiff16' | 'tiff32f'; colorSpace: 'display' | 'acescg' | 'aces2065_1' },
     triggerDownload?: boolean,
   ) => Promise<{ bytes: Uint8Array; fileName: string; mimeType: string }>;
+  exportCubeLut: (
+    opts: {
+      size: 17 | 33 | 65;
+      inputSpace: 'acescg' | 'acescct' | 'aces2065_1' | 'dwg_linear' | 'dwg_intermediate';
+      includeDisplayTransform: boolean;
+      title?: string;
+    },
+    triggerDownload?: boolean,
+  ) => Promise<{
+    cubeText: string;
+    size: number;
+    fileName: string;
+    byteLength: number;
+    hasSpatialWarning: boolean;
+  }>;
+  loadCubeLutText: (fileName: string, cubeText: string) => void;
 }
 
 test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
@@ -171,7 +187,7 @@ test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
     for (const [presetBtn, scopeBtn] of [
       ['Hue', 'Vectorscope'],
       ['Split', 'Waveform'],
-      ['Skin', 'Histogram'],
+      ['Skin', 'CIE 1931'],
       ['Primera', 'Parade'],
     ] as const) {
       await page.getByRole('button', { name: presetBtn, exact: true }).click();
@@ -194,6 +210,19 @@ test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
         expect(errs, `Errors after switching to ${presetBtn} on node ${nodeId}`).toEqual([]);
       }
     }
+
+    // Verify CIE 1931 scope controls: toggle all 6 comparison spaces + Scene/Viewer tap and capture screenshot
+    await page.getByRole('button', { name: 'CIE 1931', exact: true }).click();
+    await page.getByLabel('DWG', { exact: true }).check();
+    await page.getByLabel('ACES AP0', { exact: true }).check();
+    await page.getByRole('button', { name: 'Scene', exact: true }).click();
+    await page.evaluate(async () => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      await eng.renderFrame();
+    });
+    await page.screenshot({ path: 'test-results/studio-cie1931.png' });
+    await page.getByRole('button', { name: 'Viewer', exact: true }).click();
+    await page.getByRole('button', { name: 'Parade', exact: true }).click();
 
     // Switch to PrimeraSkin with 37-tap Soften + Show Mask + Legend to verify __TEXTURE__ / _tex2D in real WebGPU
     await page.getByRole('button', { name: 'Skin', exact: true }).click();
@@ -334,7 +363,109 @@ test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
     // Should only re-run OpenDRT + TRC (<= 2 passes; 0 if already rendered by rAF before evaluate!)
     expect(dirtyCheck.dispatchedPasses).toBeLessThanOrEqual(2);
 
-    // 8. Verify zero console errors & zero uncaught page errors throughout entire session
+    // 8. Bake +1 stop Primera grade to a 33^3 ACEScct .cube LUT, reset Primera, load the baked .cube back onto the 3D LUT node, and verify exact round-trip (0.18 -> 0.36)!
+    const baked = await page.evaluate(async () => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      return eng.exportCubeLut(
+        {
+          size: 33,
+          inputSpace: 'acescct',
+          includeDisplayTransform: false,
+          title: 'Primera Plus1Stop Test',
+        },
+        false,
+      );
+    });
+    expect(baked.size).toBe(33);
+    expect(baked.cubeText).toContain('TITLE "Primera Plus1Stop Test"');
+    expect(baked.cubeText).toContain('LUT_3D_SIZE 33');
+
+    // Reset Primera back to neutral (0 exposure) and apply the baked .cube LUT on the 3D LUT node
+    await page.getByRole('button', { name: 'Reset' }).click();
+    const lutRoundTrip = await page.evaluate(async (cubeText) => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      eng.loadCubeLutText('Plus1Stop_Baked.cube', cubeText);
+      const exec = await eng.renderFrame();
+      const scene = await eng.getExecutor()!.readbackTexture(exec!.sceneLinearTexture);
+      return {
+        midRgb: [scene[0]!, scene[1]!, scene[2]!],
+        diags: exec!.diagnosticsByNode,
+      };
+    }, baked.cubeText);
+    expect(lutRoundTrip.diags['lut'] ?? []).toEqual([]);
+    expect(lutRoundTrip.midRgb[0]).toBeCloseTo(0.36, 2);
+    expect(lutRoundTrip.midRgb[1]).toBeCloseTo(0.36, 2);
+    expect(lutRoundTrip.midRgb[2]).toBeCloseTo(0.36, 2);
+
+    // 9. Verify GPU tetrahedral vs trilinear interpolation on asymmetric 2x2x2 cube in linear ACEScg
+    const interpCheck = await page.evaluate(async () => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      const w = 16;
+      const h = 16;
+      const data = new Float32Array(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        data[i * 4 + 0] = 0.5;
+        data[i * 4 + 1] = 0.5;
+        data[i * 4 + 2] = 0.5;
+        data[i * 4 + 3] = 1.0;
+      }
+      eng.loadDecodedImage(
+        {
+          width: w,
+          height: h,
+          data,
+          format: 'tiff',
+          bitDepth: 32,
+          channels: 4,
+          isFloat: true,
+          fileName: 'mid05.tif',
+        },
+        'acescg',
+      );
+      const asymmetricCube = [
+        'TITLE "Neutral Diagonal GPU Test"',
+        'LUT_3D_SIZE 2',
+        '0.0 0.0 0.0',
+        '1.0 0.4 0.0',
+        '0.0 1.0 0.0',
+        '1.0 1.0 0.0',
+        '0.0 0.0 1.0',
+        '1.0 0.0 1.0',
+        '0.0 1.0 1.0',
+        '1.0 1.0 1.0',
+      ].join('\n');
+      eng.loadCubeLutText('asymmetric.cube', asymmetricCube);
+      await eng.renderFrame();
+      return true;
+    });
+    expect(interpCheck).toBe(true);
+
+    // Switch LUT working space to ACEScg Linear so [0.5, 0.5, 0.5] hits exact cube center
+    await page.getByLabel('LUT Working Space').selectOption('acescg');
+    const tetPixel = await page.evaluate(async () => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      const exec = await eng.renderFrame();
+      const scene = await eng.getExecutor()!.readbackTexture(exec!.sceneLinearTexture);
+      return [scene[0]!, scene[1]!, scene[2]!];
+    });
+    // Tetrahedral strictly preserves neutral diagonal: [0.5, 0.5, 0.5]
+    expect(tetPixel[0]).toBeCloseTo(0.5, 3);
+    expect(tetPixel[1]).toBeCloseTo(0.5, 3);
+    expect(tetPixel[2]).toBeCloseTo(0.5, 3);
+
+    // Switch to Trilinear: green channel bleeds to 0.55
+    await page.getByLabel('LUT Interpolation Mode').selectOption('trilinear');
+    const triPixel = await page.evaluate(async () => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      const exec = await eng.renderFrame();
+      const scene = await eng.getExecutor()!.readbackTexture(exec!.sceneLinearTexture);
+      return [scene[0]!, scene[1]!, scene[2]!];
+    });
+    expect(triPixel[0]).toBeCloseTo(0.5, 3);
+    expect(triPixel[1]).toBeCloseTo(0.55, 3);
+    expect(triPixel[2]).toBeCloseTo(0.5, 3);
+
+    // 10. Verify zero console errors & zero uncaught page errors throughout entire session
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });

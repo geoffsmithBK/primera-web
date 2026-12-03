@@ -1,9 +1,19 @@
-import type { DisplayTrcMode } from '@primera/color';
+import {
+  WORKING_SPACES,
+  type DisplayTrcMode,
+  type WorkingSpaceId,
+} from '@primera/color';
 import type { DctlUiParam } from '@primera/dctl-wgsl';
-import type { DctlNode, DisplayTransformNode, SourceNode } from '@primera/engine';
+import type {
+  DctlNode,
+  DisplayTransformNode,
+  Lut3dNode,
+  LutInterpolationMode,
+  SourceNode,
+} from '@primera/engine';
 import { useRef } from 'react';
 import { studioController } from '../engine/renderController.ts';
-import { PRIMERA_PRESETS } from '../presets.ts';
+import { LUT_PRESETS, PRIMERA_PRESETS } from '../presets.ts';
 import { useGradingStore } from '../store/gradingStore.ts';
 
 function computeStep(param: { min: number; max: number; step: number }): number {
@@ -161,20 +171,28 @@ function ParamControl({ nodeId, param, value }: ParamControlProps) {
 
 export function InspectorPane() {
   const dctlInputRef = useRef<HTMLInputElement | null>(null);
+  const cubeInputRef = useRef<HTMLInputElement | null>(null);
 
   const graph = useGradingStore((s) => s.graph);
   const selectedNodeId = useGradingStore((s) => s.selectedNodeId);
   const dctlSchemas = useGradingStore((s) => s.dctlSchemas);
+  const lutMetaByNode = useGradingStore((s) => s.lutMetaByNode);
   const diagnosticsByNode = useGradingStore((s) => s.diagnosticsByNode);
 
   const setSelectedNodeId = useGradingStore((s) => s.setSelectedNodeId);
   const selectPrimeraPreset = useGradingStore((s) => s.selectPrimeraPreset);
+  const selectLutPreset = useGradingStore((s) => s.selectLutPreset);
+  const setLutIntensity = useGradingStore((s) => s.setLutIntensity);
+  const setLutWorkingSpace = useGradingStore((s) => s.setLutWorkingSpace);
+  const setLutInterpolation = useGradingStore((s) => s.setLutInterpolation);
+  const resetLutNode = useGradingStore((s) => s.resetLutNode);
   const resetNodeParams = useGradingStore((s) => s.resetNodeParams);
   const toggleNodeBypass = useGradingStore((s) => s.toggleNodeBypass);
   const setDisplayTrcMode = useGradingStore((s) => s.setDisplayTrcMode);
 
   const node = graph.nodes.find((n) => n.id === selectedNodeId) ?? graph.nodes[1]!;
   const schema = dctlSchemas[node.id];
+  const lutMeta = lutMetaByNode[node.id];
   const diagnostics = diagnosticsByNode[node.id] ?? [];
 
   const isOutputOpenDrt =
@@ -198,10 +216,16 @@ export function InspectorPane() {
           Grading DCTL
         </button>
         <button
+          className={`node-tab ${node.id === 'lut' ? 'is-active' : ''}`}
+          onClick={() => setSelectedNodeId('lut')}
+        >
+          3D LUT
+        </button>
+        <button
           className={`node-tab ${node.id === 'output' ? 'is-active' : ''}`}
           onClick={() => setSelectedNodeId('output')}
         >
-          OpenDRT Output
+          OpenDRT
         </button>
       </div>
 
@@ -239,6 +263,40 @@ export function InspectorPane() {
         </div>
       )}
 
+      {node.type === 'lut3d' && (
+        <div className="preset-bar">
+          <div className="preset-pills">
+            {LUT_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                className={`preset-pill ${node.lutId === preset.id ? 'is-active' : ''}`}
+                onClick={() => selectLutPreset(preset.id)}
+              >
+                {preset.shortLabel}
+              </button>
+            ))}
+          </div>
+          <input
+            ref={cubeInputRef}
+            type="file"
+            accept=".cube"
+            style={{ display: 'none' }}
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              if (file) await studioController.loadImageFile(file);
+              e.target.value = '';
+            }}
+          />
+          <button
+            className="btn-mini"
+            onClick={() => cubeInputRef.current?.click()}
+            title="Load a 1D or 3D .cube LUT file"
+          >
+            + .cube
+          </button>
+        </div>
+      )}
+
       <div className="inspector-header">
         <div>
           <h2 className="inspector-title">{node.label}</h2>
@@ -246,12 +304,14 @@ export function InspectorPane() {
             {node.type === 'source' && `Input Transform: ${(node as SourceNode).idt}`}
             {node.type === 'dctl' &&
               `Working Space: ${(node as DctlNode).workingSpace.toUpperCase()} (auto-framed)`}
+            {node.type === 'lut3d' &&
+              `Space: ${WORKING_SPACES[(node as Lut3dNode).workingSpace].label}`}
             {node.type === 'display_transform' &&
               `Input Sync: ${graph.workingSpace === 'acescg' ? 'ACEScg Linear' : 'DWG Linear'} (locked)`}
           </div>
         </div>
 
-        {(node.type === 'dctl' || node.type === 'display_transform') && (
+        {(node.type === 'dctl' || node.type === 'lut3d' || node.type === 'display_transform') && (
           <div className="inspector-actions">
             <button
               className={`btn-mini ${node.bypass ? 'is-warn' : ''}`}
@@ -261,7 +321,11 @@ export function InspectorPane() {
             </button>
             <button
               className="btn-mini"
-              onClick={() => resetNodeParams(node.id)}
+              onClick={() =>
+                node.type === 'lut3d'
+                  ? resetLutNode(node.id)
+                  : resetNodeParams(node.id)
+              }
             >
               Reset
             </button>
@@ -271,7 +335,9 @@ export function InspectorPane() {
 
       {diagnostics.length > 0 && (
         <div className="diag-box">
-          <div className="diag-title">DCTL Compiler Diagnostics</div>
+          <div className="diag-title">
+            {node.type === 'lut3d' ? '.cube LUT Diagnostics' : 'DCTL Compiler Diagnostics'}
+          </div>
           {diagnostics.map((d, idx) => (
             <div key={idx} className={`diag-item diag-${d.severity}`}>
               L{d.line}:{d.column} — {d.message}
@@ -281,6 +347,125 @@ export function InspectorPane() {
       )}
 
       <div className="inspector-body">
+        {node.type === 'lut3d' && (
+          <>
+            {node.cubeText && lutMeta ? (
+              <div className="lut-meta-card">
+                <div className="lut-meta-row">
+                  <span className="lut-meta-label">LUT</span>
+                  <span className="lut-meta-val" title={node.fileName ?? lutMeta.title}>
+                    {lutMeta.title}
+                  </span>
+                </div>
+                <div className="lut-meta-row">
+                  <span className="lut-meta-label">Lattice</span>
+                  <span className="lut-meta-val">
+                    {lutMeta.kind === '3d'
+                      ? `${lutMeta.size}×${lutMeta.size}×${lutMeta.size} 3D`
+                      : `${lutMeta.size} 1D`}{' '}
+                    · [{lutMeta.domainMin[0].toFixed(2)}..{lutMeta.domainMax[0].toFixed(2)}]
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <p className="inspector-empty">
+                No `.cube` LUT loaded (pass-through). Pick a starter preset above,
+                click <strong>+ .cube</strong>, or drag-and-drop any 1D/3D{' '}
+                <code>.cube</code> file onto the viewport.
+              </p>
+            )}
+
+            <div className="param-row">
+              <div className="param-header">
+                <span
+                  className={`param-label ${Math.abs(node.intensity - 1) > 0.005 ? 'is-modified' : ''}`}
+                  onDoubleClick={() => setLutIntensity(node.id, 1.0)}
+                  title="Blend between bypass (0.0) and full LUT (1.0). Double-click to reset."
+                >
+                  LUT Intensity
+                </span>
+                <input
+                  type="number"
+                  className="param-num"
+                  aria-label="LUT Intensity value"
+                  value={Number(node.intensity.toFixed(2))}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  onChange={(e) => {
+                    const n = Number(e.target.value);
+                    if (Number.isFinite(n)) setLutIntensity(node.id, n);
+                  }}
+                />
+              </div>
+              <input
+                type="range"
+                className="param-slider"
+                aria-label="LUT Intensity"
+                min={0}
+                max={1}
+                step={0.01}
+                value={node.intensity}
+                onDoubleClick={() => setLutIntensity(node.id, 1.0)}
+                onChange={(e) => setLutIntensity(node.id, Number(e.target.value))}
+              />
+            </div>
+
+            <div className="param-row param-row-combo">
+              <div className="param-header">
+                <span className="param-label">
+                  LUT Working Space
+                  <span
+                    className="tooltip-dot"
+                    title="Scene-referred color space the LUT expects. Exact analytical transforms are inserted automatically at the node boundary."
+                  >
+                    ?
+                  </span>
+                </span>
+              </div>
+              <select
+                className="select-input select-full"
+                aria-label="LUT Working Space"
+                value={node.workingSpace}
+                onChange={(e) =>
+                  setLutWorkingSpace(node.id, e.target.value as WorkingSpaceId)
+                }
+              >
+                {Object.values(WORKING_SPACES).map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="param-row param-row-combo">
+              <div className="param-header">
+                <span className="param-label">
+                  3D Interpolation
+                  <span
+                    className="tooltip-dot"
+                    title="Tetrahedral (6-tetrahedra) preserves neutral greys and avoids trilinear chroma bleed; matches DaVinci Resolve & OCIO."
+                  >
+                    ?
+                  </span>
+                </span>
+              </div>
+              <select
+                className="select-input select-full"
+                aria-label="LUT Interpolation Mode"
+                value={node.interpolation}
+                onChange={(e) =>
+                  setLutInterpolation(node.id, e.target.value as LutInterpolationMode)
+                }
+              >
+                <option value="tetrahedral">Tetrahedral (Resolve / OCIO)</option>
+                <option value="trilinear">Trilinear</option>
+              </select>
+            </div>
+          </>
+        )}
+
         {isOutputOpenDrt && (
           <div className="param-row param-row-combo">
             <div className="param-header">

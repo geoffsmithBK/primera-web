@@ -115,9 +115,9 @@ export function App() {
       const store = useGradingStore.getState();
       if ((e.key === 'd' || e.key === 'D') && (e.shiftKey || e.ctrlKey || e.metaKey)) {
         e.preventDefault();
-        store.toggleNodeBypass(
-          store.selectedNodeId === 'output' ? 'output' : 'grade',
-        );
+        const targetId =
+          store.selectedNodeId === 'source' ? 'grade' : store.selectedNodeId;
+        store.toggleNodeBypass(targetId);
       } else if (e.key === 's' || e.key === 'S') {
         if (!e.ctrlKey && !e.metaKey) {
           store.setViewport({ splitEnabled: !store.viewport.splitEnabled });

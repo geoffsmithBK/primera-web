@@ -5,6 +5,7 @@ node_modules/
 dist/
 build/
 .vite/
+.vercel
 *.tsbuildinfo
 
 # Test & Playwright Artifacts

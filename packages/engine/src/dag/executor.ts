@@ -17,6 +17,13 @@ import {
   Rgba32FloatTexturePool,
   type PooledTexture,
 } from '../gpu/texturePool.ts';
+import {
+  encodeCubeLut,
+  generateIdentityLatticeRgba,
+  packCubeLutVec4,
+  parseCubeLut,
+  type ParsedCubeLut,
+} from '../io/cube.ts';
 import type { DecodedImage } from '../io/types.ts';
 import {
   topologicalSortGraph,
@@ -24,6 +31,8 @@ import {
   type DisplayTransformNode,
   type GraphDocument,
   type GraphNode,
+  type Lut3dNode,
+  type LutInterpolationMode,
   type SourceNode,
 } from './types.ts';
 
@@ -74,6 +83,205 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `.trim();
 
+/**
+ * WGSL compute shader for 1D and 3D `.cube` LUT evaluation in `rgba32float`
+ * with exact 6-tetrahedra (Resolve/OCIO) and trilinear interpolation.
+ * Uses a `read`-only storage buffer so it works cleanly on 100% of WebGPU devices
+ * without requiring `float32-filterable` or hitting 3D texture dimension limits on 1D LUTs.
+ */
+const LUT_COMPUTE_WGSL = `
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var dst_tex: texture_storage_2d<rgba32float, write>;
+
+struct LutUniforms {
+  width: i32,
+  height: i32,
+  lut_size: i32,
+  kind: i32,        // 0 = 3D, 1 = 1D
+  interp_mode: i32, // 0 = tetrahedral, 1 = trilinear
+  intensity: f32,
+  _pad0: i32,
+  _pad1: i32,
+  domain_min: vec4<f32>,
+  domain_max: vec4<f32>,
+}
+@group(0) @binding(2) var<uniform> params: LutUniforms;
+@group(0) @binding(3) var<storage, read> lut_data: array<vec4<f32>>;
+
+fn load_lut3d(r: i32, g: i32, b: i32, size: i32) -> vec3<f32> {
+  let idx = (b * size + g) * size + r;
+  return lut_data[idx].rgb;
+}
+
+fn eval_lut1d(u: vec3<f32>, size: i32) -> vec3<f32> {
+  let max_i = size - 1;
+  let max_f = f32(max_i);
+
+  let sr = u.x * max_f;
+  let r0 = min(max_i, i32(floor(sr)));
+  let r1 = min(max_i, r0 + 1);
+  let out_r = mix(lut_data[r0].x, lut_data[r1].x, sr - f32(r0));
+
+  let sg = u.y * max_f;
+  let g0 = min(max_i, i32(floor(sg)));
+  let g1 = min(max_i, g0 + 1);
+  let out_g = mix(lut_data[g0].y, lut_data[g1].y, sg - f32(g0));
+
+  let sb = u.z * max_f;
+  let b0 = min(max_i, i32(floor(sb)));
+  let b1 = min(max_i, b0 + 1);
+  let out_b = mix(lut_data[b0].z, lut_data[b1].z, sb - f32(b0));
+
+  return vec3<f32>(out_r, out_g, out_b);
+}
+
+fn eval_lut3d_tetrahedral(u: vec3<f32>, size: i32) -> vec3<f32> {
+  let max_i = size - 1;
+  let s = u * f32(max_i);
+  let p0 = min(vec3<i32>(floor(s)), vec3<i32>(max_i));
+  let p1 = min(p0 + vec3<i32>(1), vec3<i32>(max_i));
+  let f = s - vec3<f32>(p0);
+
+  let c000 = load_lut3d(p0.x, p0.y, p0.z, size);
+  let c111 = load_lut3d(p1.x, p1.y, p1.z, size);
+
+  if (f.x >= f.y) {
+    if (f.y >= f.z) {
+      let c100 = load_lut3d(p1.x, p0.y, p0.z, size);
+      let c110 = load_lut3d(p1.x, p1.y, p0.z, size);
+      return (1.0 - f.x) * c000 + (f.x - f.y) * c100 + (f.y - f.z) * c110 + f.z * c111;
+    } else if (f.x >= f.z) {
+      let c100 = load_lut3d(p1.x, p0.y, p0.z, size);
+      let c101 = load_lut3d(p1.x, p0.y, p1.z, size);
+      return (1.0 - f.x) * c000 + (f.x - f.z) * c100 + (f.z - f.y) * c101 + f.y * c111;
+    } else {
+      let c001 = load_lut3d(p0.x, p0.y, p1.z, size);
+      let c101 = load_lut3d(p1.x, p0.y, p1.z, size);
+      return (1.0 - f.z) * c000 + (f.z - f.x) * c001 + (f.x - f.y) * c101 + f.y * c111;
+    }
+  } else {
+    if (f.x >= f.z) {
+      let c010 = load_lut3d(p0.x, p1.y, p0.z, size);
+      let c110 = load_lut3d(p1.x, p1.y, p0.z, size);
+      return (1.0 - f.y) * c000 + (f.y - f.x) * c010 + (f.x - f.z) * c110 + f.z * c111;
+    } else if (f.y >= f.z) {
+      let c010 = load_lut3d(p0.x, p1.y, p0.z, size);
+      let c011 = load_lut3d(p0.x, p1.y, p1.z, size);
+      return (1.0 - f.y) * c000 + (f.y - f.z) * c010 + (f.z - f.x) * c011 + f.x * c111;
+    } else {
+      let c001 = load_lut3d(p0.x, p0.y, p1.z, size);
+      let c011 = load_lut3d(p0.x, p1.y, p1.z, size);
+      return (1.0 - f.z) * c000 + (f.z - f.y) * c001 + (f.y - f.x) * c011 + f.x * c111;
+    }
+  }
+}
+
+fn eval_lut3d_trilinear(u: vec3<f32>, size: i32) -> vec3<f32> {
+  let max_i = size - 1;
+  let s = u * f32(max_i);
+  let p0 = min(vec3<i32>(floor(s)), vec3<i32>(max_i));
+  let p1 = min(p0 + vec3<i32>(1), vec3<i32>(max_i));
+  let f = s - vec3<f32>(p0);
+
+  let c00 = mix(load_lut3d(p0.x, p0.y, p0.z, size), load_lut3d(p1.x, p0.y, p0.z, size), f.x);
+  let c10 = mix(load_lut3d(p0.x, p1.y, p0.z, size), load_lut3d(p1.x, p1.y, p0.z, size), f.x);
+  let c01 = mix(load_lut3d(p0.x, p0.y, p1.z, size), load_lut3d(p1.x, p0.y, p1.z, size), f.x);
+  let c11 = mix(load_lut3d(p0.x, p1.y, p1.z, size), load_lut3d(p1.x, p1.y, p1.z, size), f.x);
+  return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+}
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= params.width || y >= params.height) {
+    return;
+  }
+  let px = textureLoad(src_tex, vec2<i32>(x, y), 0);
+  let span = max(params.domain_max.xyz - params.domain_min.xyz, vec3<f32>(1e-7));
+  let u = clamp((px.rgb - params.domain_min.xyz) / span, vec3<f32>(0.0), vec3<f32>(1.0));
+
+  var lut_rgb: vec3<f32>;
+  if (params.kind == 1) {
+    lut_rgb = eval_lut1d(u, params.lut_size);
+  } else if (params.interp_mode == 1) {
+    lut_rgb = eval_lut3d_trilinear(u, params.lut_size);
+  } else {
+    lut_rgb = eval_lut3d_tetrahedral(u, params.lut_size);
+  }
+
+  let blended = mix(px.rgb, lut_rgb, clamp(params.intensity, 0.0, 1.0));
+  textureStore(dst_tex, vec2<i32>(x, y), vec4<f32>(blended, px.w));
+}
+`.trim();
+
+function packLutUniforms(
+  width: number,
+  height: number,
+  lut: ParsedCubeLut,
+  interpolation: LutInterpolationMode,
+  intensity: number,
+  target?: ArrayBuffer,
+): ArrayBuffer {
+  const buf = target ?? new ArrayBuffer(64);
+  const view = new DataView(buf);
+  view.setInt32(0, Math.trunc(width), true);
+  view.setInt32(4, Math.trunc(height), true);
+  view.setInt32(8, Math.trunc(lut.size), true);
+  view.setInt32(12, lut.kind === '1d' ? 1 : 0, true);
+  view.setInt32(16, interpolation === 'trilinear' ? 1 : 0, true);
+  view.setFloat32(20, intensity, true);
+  view.setInt32(24, 0, true);
+  view.setInt32(28, 0, true);
+  view.setFloat32(32, lut.domainMin[0], true);
+  view.setFloat32(36, lut.domainMin[1], true);
+  view.setFloat32(40, lut.domainMin[2], true);
+  view.setFloat32(44, 0, true);
+  view.setFloat32(48, lut.domainMax[0], true);
+  view.setFloat32(52, lut.domainMax[1], true);
+  view.setFloat32(56, lut.domainMax[2], true);
+  view.setFloat32(60, 0, true);
+  return buf;
+}
+
+interface CompiledCubeLut {
+  sourceHash: string;
+  parsed: ParsedCubeLut | null;
+  buffer: GPUBuffer | null;
+  errors: DctlDiagnostic[];
+}
+
+export interface LutNodeMeta {
+  title: string;
+  kind: '3d' | '1d';
+  size: number;
+  domainMin: readonly [number, number, number];
+  domainMax: readonly [number, number, number];
+}
+
+export interface BakeCubeLutOptions {
+  /** Cube lattice dimension per axis: 17, 33 (standard), or 65 (mastering) */
+  size: 17 | 33 | 65;
+  /** Input color space represented by the `[0, 1]^3` LUT lattice */
+  inputSpace: WorkingSpaceId;
+  /**
+   * When `false`, bakes a Creative Look LUT (`inputSpace -> inputSpace`, pre-DRT).
+   * When `true`, bakes a Display/Show LUT including the DisplayTransform (OpenDRT + TRC).
+   */
+  includeDisplayTransform: boolean;
+  /** Optional title written into the `.cube` `TITLE "..."` header */
+  title?: string;
+}
+
+export interface BakeCubeLutResult {
+  cubeText: string;
+  size: number;
+  inputSpace: WorkingSpaceId;
+  includeDisplayTransform: boolean;
+  /** True when an active spatial `__TEXTURE__` DCTL (e.g. PrimeraSkin) was encountered during bake */
+  hasSpatialWarning: boolean;
+}
+
 interface CompiledDctlProgram {
   sourceHash: string;
   compileResult: DctlCompileResult;
@@ -105,6 +313,8 @@ export interface ExecutionResult {
   height: number;
   /** Per-node compiler/shader diagnostics */
   diagnosticsByNode: Record<string, DctlDiagnostic[]>;
+  /** Parsed metadata for active `.cube` LUT nodes */
+  lutMetaByNode: Record<string, LutNodeMeta>;
   /** Number of GPU passes actually dispatched (for dirty-subtree verification) */
   dispatchedPasses: number;
 }
@@ -148,11 +358,14 @@ export class DagExecutor {
   public readonly pool: Rgba32FloatTexturePool;
 
   private readonly sharedBindGroupLayout: GPUBindGroupLayout;
+  private readonly lutBindGroupLayout: GPUBindGroupLayout;
   private readonly idtPipeline: GPUComputePipeline;
   private readonly spacePipeline: GPUComputePipeline;
   private readonly trcPipeline: GPUComputePipeline;
+  private readonly lutPipeline: GPUComputePipeline;
 
   private readonly programCache = new Map<string, CompiledDctlProgram>();
+  private readonly lutCache = new Map<string, CompiledCubeLut>();
   private readonly nodeCache = new Map<string, NodeCacheEntry>();
   private readonly nodeUniformBuffers = new Map<string, { buffer: GPUBuffer; staging: ArrayBuffer }>();
 
@@ -222,6 +435,50 @@ export class DagExecutor {
         module: device.createShaderModule({
           label: 'primera-display-trc',
           code: DISPLAY_TRC_COMPUTE_WGSL,
+        }),
+        entryPoint: 'main',
+      },
+    });
+
+    this.lutBindGroupLayout = device.createBindGroupLayout({
+      label: 'primera-lut-bgl',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: {
+            access: 'write-only',
+            format: 'rgba32float',
+            viewDimension: '2d',
+          },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: 'uniform' },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: 'read-only-storage' },
+        },
+      ],
+    });
+
+    this.lutPipeline = device.createComputePipeline({
+      label: 'primera-lut3d-pipeline',
+      layout: device.createPipelineLayout({
+        bindGroupLayouts: [this.lutBindGroupLayout],
+      }),
+      compute: {
+        module: device.createShaderModule({
+          label: 'primera-lut3d',
+          code: LUT_COMPUTE_WGSL,
         }),
         entryPoint: 'main',
       },
@@ -347,6 +604,50 @@ export class DagExecutor {
     return entry;
   }
 
+  /**
+   * Parse and upload a `.cube` 1D/3D LUT into a cached GPU storage buffer.
+   */
+  public ensureCubeLut(cubeText: string, label = 'lut'): CompiledCubeLut {
+    const sourceHash = hashString(cubeText);
+    const cached = this.lutCache.get(sourceHash);
+    if (cached) return cached;
+
+    try {
+      const parsed = parseCubeLut(cubeText, label);
+      const packed = packCubeLutVec4(parsed);
+      const buffer = this.device.createBuffer({
+        label: `primera-lut-${label}-${parsed.size}`,
+        size: packed.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.device.queue.writeBuffer(
+        buffer,
+        0,
+        packed.buffer as ArrayBuffer,
+        packed.byteOffset,
+        packed.byteLength,
+      );
+      const entry: CompiledCubeLut = {
+        sourceHash,
+        parsed,
+        buffer,
+        errors: [],
+      };
+      this.lutCache.set(sourceHash, entry);
+      return entry;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const entry: CompiledCubeLut = {
+        sourceHash,
+        parsed: null,
+        buffer: null,
+        errors: [{ severity: 'error', line: 1, column: 1, message: `[.cube] ${msg}` }],
+      };
+      this.lutCache.set(sourceHash, entry);
+      return entry;
+    }
+  }
+
   private getOrCreateUniformBuffer(
     slotKey: string,
     byteSize: number,
@@ -393,6 +694,31 @@ export class DagExecutor {
     pass.end();
   }
 
+  private dispatchLutPass(
+    encoder: GPUCommandEncoder,
+    srcView: GPUTextureView,
+    dstView: GPUTextureView,
+    uniformBuffer: GPUBuffer,
+    lutBuffer: GPUBuffer,
+    width: number,
+    height: number,
+  ): void {
+    const bindGroup = this.device.createBindGroup({
+      layout: this.lutBindGroupLayout,
+      entries: [
+        { binding: 0, resource: srcView },
+        { binding: 1, resource: dstView },
+        { binding: 2, resource: { buffer: uniformBuffer } },
+        { binding: 3, resource: { buffer: lutBuffer } },
+      ],
+    });
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(this.lutPipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(Math.ceil(width / 16), Math.ceil(height / 16));
+    pass.end();
+  }
+
   private setCache(
     cacheSlot: string,
     cacheKey: string,
@@ -432,15 +758,32 @@ export class DagExecutor {
     const height = this.sourceHeight;
     const ordered = topologicalSortGraph(doc);
     const diagnosticsByNode: Record<string, DctlDiagnostic[]> = {};
+    const lutMetaByNode: Record<string, LutNodeMeta> = {};
 
-    // Pre-compile any DCTL programs needed before recording commands
+    // Pre-compile any DCTL programs and parse/upload `.cube` LUTs before recording commands
     const programs = new Map<string, CompiledDctlProgram>();
+    const luts = new Map<string, CompiledCubeLut>();
     for (const node of ordered) {
       if (node.type === 'dctl' || (node.type === 'display_transform' && node.drtKind === 'dctl')) {
         const prog = await this.ensureDctlProgram(node.source, node.label);
         programs.set(node.id, prog);
         if (prog.shaderErrors.length > 0) {
           diagnosticsByNode[node.id] = prog.shaderErrors;
+        }
+      } else if (node.type === 'lut3d' && node.cubeText) {
+        const compiled = this.ensureCubeLut(node.cubeText, node.fileName ?? node.label);
+        luts.set(node.id, compiled);
+        if (compiled.errors.length > 0) {
+          diagnosticsByNode[node.id] = compiled.errors;
+        }
+        if (compiled.parsed) {
+          lutMetaByNode[node.id] = {
+            title: compiled.parsed.title,
+            kind: compiled.parsed.kind,
+            size: compiled.parsed.size,
+            domainMin: compiled.parsed.domainMin,
+            domainMax: compiled.parsed.domainMax,
+          };
         }
       }
     }
@@ -697,6 +1040,65 @@ export class DagExecutor {
         const outEntry = { texture: outTex, space: dctlNode.workingSpace, key: cacheKey };
         nodeOutputs.set(dctlNode.id, outEntry);
         gradingSpaceOutput = outEntry;
+      } else if (node.type === 'lut3d') {
+        const lutNode = node as Lut3dNode;
+        const upstream = findUpstream(lutNode.id);
+        if (!upstream) continue;
+
+        if (lutNode.bypass || !lutNode.cubeText || lutNode.intensity <= 0) {
+          nodeOutputs.set(lutNode.id, upstream);
+          gradingSpaceOutput = upstream;
+          continue;
+        }
+
+        const compiled = luts.get(lutNode.id);
+        if (!compiled || !compiled.parsed || !compiled.buffer) {
+          nodeOutputs.set(lutNode.id, upstream);
+          continue;
+        }
+
+        const framedInput = runSpaceConvert(
+          `${lutNode.id}_frame_in`,
+          upstream,
+          lutNode.workingSpace,
+        );
+
+        const cacheKey = `lut:${framedInput.key}:${compiled.sourceHash}:${lutNode.interpolation}:${lutNode.intensity}`;
+        const cached = this.nodeCache.get(lutNode.id);
+        let outTex: PooledTexture;
+        if (cached && cached.cacheKey === cacheKey) {
+          outTex = cached.texture;
+        } else {
+          const ubo = this.getOrCreateUniformBuffer(lutNode.id, 64);
+          packLutUniforms(
+            width,
+            height,
+            compiled.parsed,
+            lutNode.interpolation,
+            lutNode.intensity,
+            ubo.staging,
+          );
+          this.device.queue.writeBuffer(ubo.buffer, 0, ubo.staging, 0, 64);
+
+          outTex = this.pool.acquire(width, height, TEX_USAGE_IO);
+          this.dispatchLutPass(
+            encoder,
+            framedInput.texture.view,
+            outTex.view,
+            ubo.buffer,
+            compiled.buffer,
+            width,
+            height,
+          );
+          dispatchedPasses++;
+
+          this.setCache(lutNode.id, cacheKey, lutNode.workingSpace, outTex);
+          this.pool.release(outTex);
+        }
+
+        const outEntry = { texture: outTex, space: lutNode.workingSpace, key: cacheKey };
+        nodeOutputs.set(lutNode.id, outEntry);
+        gradingSpaceOutput = outEntry;
       } else if (node.type === 'display_transform') {
         displayNode = node as DisplayTransformNode;
         const upstream = findUpstream(displayNode.id);
@@ -744,8 +1146,255 @@ export class DagExecutor {
       width,
       height,
       diagnosticsByNode,
+      lutMetaByNode,
       dispatchedPasses,
     };
+  }
+
+  /**
+   * Bake the active grading DAG into a standard Adobe / DaVinci Resolve 3D `.cube` LUT
+   * by evaluating an isolated `(size * size) x size` identity lattice on the GPU in `rgba32float`.
+   * Leaves the active still image, texture pool, and node caches completely untouched.
+   */
+  public async bakeCubeLut(
+    doc: GraphDocument,
+    options: BakeCubeLutOptions,
+  ): Promise<BakeCubeLutResult> {
+    const { size, inputSpace, includeDisplayTransform, title } = options;
+    const lattice = generateIdentityLatticeRgba(size);
+    const { width, height } = lattice;
+    const ordered = topologicalSortGraph(doc);
+
+    // Pre-compile active DCTL programs and upload any active LUTs
+    const programs = new Map<string, CompiledDctlProgram>();
+    const luts = new Map<string, CompiledCubeLut>();
+    let hasSpatialWarning = false;
+
+    for (const node of ordered) {
+      if (node.type === 'dctl' && !node.bypass) {
+        const prog = await this.ensureDctlProgram(node.source, node.label);
+        programs.set(node.id, prog);
+        if (prog.compileResult.entryKind === 'texture') {
+          hasSpatialWarning = true;
+        }
+      } else if (
+        node.type === 'display_transform' &&
+        includeDisplayTransform &&
+        !node.bypass &&
+        node.drtKind === 'dctl'
+      ) {
+        const prog = await this.ensureDctlProgram(node.source, node.label);
+        programs.set(node.id, prog);
+      } else if (node.type === 'lut3d' && !node.bypass && node.cubeText && node.intensity > 0) {
+        luts.set(node.id, this.ensureCubeLut(node.cubeText, node.fileName ?? node.label));
+      }
+    }
+
+    const tempTextures: GPUTexture[] = [];
+    const tempBuffers: GPUBuffer[] = [];
+
+    const makeTempTex = (extraUsage: GPUTextureUsageFlags = 0): { texture: GPUTexture; view: GPUTextureView } => {
+      const texture = this.device.createTexture({
+        label: `primera-bake-lut-${tempTextures.length}`,
+        size: { width, height, depthOrArrayLayers: 1 },
+        format: 'rgba32float',
+        usage: TEX_USAGE_IO | extraUsage,
+      });
+      tempTextures.push(texture);
+      return { texture, view: texture.createView() };
+    };
+
+    const makeTempUbo = (bytes: ArrayBuffer): GPUBuffer => {
+      const aligned = Math.max(16, Math.ceil(bytes.byteLength / 16) * 16);
+      const buffer = this.device.createBuffer({
+        label: `primera-bake-ubo-${tempBuffers.length}`,
+        size: aligned,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      tempBuffers.push(buffer);
+      this.device.queue.writeBuffer(buffer, 0, bytes, 0, bytes.byteLength);
+      return buffer;
+    };
+
+    try {
+      const initTex = makeTempTex(GPUTextureUsage.COPY_DST);
+      this.device.queue.writeTexture(
+        { texture: initTex.texture },
+        lattice.data.buffer as ArrayBuffer,
+        {
+          offset: lattice.data.byteOffset,
+          bytesPerRow: width * 16,
+          rowsPerImage: height,
+        },
+        { width, height, depthOrArrayLayers: 1 },
+      );
+
+      const encoder = this.device.createCommandEncoder({ label: 'primera-bake-cube-lut' });
+
+      const dispatchShared = (
+        pipeline: GPUComputePipeline,
+        srcView: GPUTextureView,
+        dstView: GPUTextureView,
+        ubo: GPUBuffer,
+      ) => {
+        const bg = this.device.createBindGroup({
+          layout: this.sharedBindGroupLayout,
+          entries: [
+            { binding: 0, resource: srcView },
+            { binding: 1, resource: dstView },
+            { binding: 2, resource: { buffer: ubo } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil(width / 16), Math.ceil(height / 16));
+        pass.end();
+      };
+
+      let currentTex = initTex;
+      let currentSpace: WorkingSpaceId = inputSpace;
+
+      const convertSpace = (targetSpace: WorkingSpaceId) => {
+        if (currentSpace === targetSpace) return;
+        const ubo = makeTempUbo(packWorkingSpaceUniforms(currentSpace, targetSpace, width, height));
+        const nextTex = makeTempTex();
+        dispatchShared(this.spacePipeline, currentTex.view, nextTex.view, ubo);
+        currentTex = nextTex;
+        currentSpace = targetSpace;
+      };
+
+      for (const node of ordered) {
+        if (node.type === 'source') {
+          continue;
+        } else if (node.type === 'dctl') {
+          if (node.bypass) continue;
+          const prog = programs.get(node.id);
+          if (!prog || !prog.pipeline) continue;
+
+          convertSpace(node.workingSpace);
+          const uboBytes = prog.compileResult.packUniforms(node.params, width, height);
+          const ubo = makeTempUbo(uboBytes);
+          const nextTex = makeTempTex();
+          dispatchShared(prog.pipeline, currentTex.view, nextTex.view, ubo);
+          currentTex = nextTex;
+        } else if (node.type === 'lut3d') {
+          if (node.bypass || !node.cubeText || node.intensity <= 0) continue;
+          const compiled = luts.get(node.id);
+          if (!compiled || !compiled.parsed || !compiled.buffer) continue;
+
+          convertSpace(node.workingSpace);
+          const uboBytes = packLutUniforms(
+            width,
+            height,
+            compiled.parsed,
+            node.interpolation,
+            node.intensity,
+          );
+          const ubo = makeTempUbo(uboBytes);
+          const nextTex = makeTempTex();
+          this.dispatchLutPass(
+            encoder,
+            currentTex.view,
+            nextTex.view,
+            ubo,
+            compiled.buffer,
+            width,
+            height,
+          );
+          currentTex = nextTex;
+        } else if (node.type === 'display_transform') {
+          if (!includeDisplayTransform || node.bypass) continue;
+          const prog = programs.get(node.id);
+          if (!prog || !prog.pipeline) continue;
+
+          convertSpace(doc.workingSpace);
+          const sync = getOpenDrtInputSync(currentSpace);
+          const mergedParams: Record<string, number> = {
+            ...node.params,
+            in_gamut: sync.in_gamut,
+            in_oetf: sync.in_oetf,
+          };
+          const drtUbo = makeTempUbo(
+            prog.compileResult.packUniforms(mergedParams, width, height),
+          );
+          const drtTex = makeTempTex();
+          dispatchShared(prog.pipeline, currentTex.view, drtTex.view, drtUbo);
+          currentTex = drtTex;
+
+          const displayPresetIdx = Math.trunc(node.params['display_encoding_preset'] ?? 1);
+          const displayMeta = getOpenDrtDisplayMeta(displayPresetIdx);
+          if (node.trcMode === 'colorsync_srgb' && displayMeta.openDrtPowerGamma !== null) {
+            const trcBytes = new ArrayBuffer(16);
+            const trcView = new DataView(trcBytes);
+            trcView.setInt32(0, width, true);
+            trcView.setInt32(4, height, true);
+            trcView.setFloat32(8, displayMeta.openDrtPowerGamma, true);
+            trcView.setInt32(12, 0, true);
+            const trcUbo = makeTempUbo(trcBytes);
+            const trcTex = makeTempTex();
+            dispatchShared(this.trcPipeline, currentTex.view, trcTex.view, trcUbo);
+            currentTex = trcTex;
+          }
+        }
+      }
+
+      if (!includeDisplayTransform) {
+        convertSpace(inputSpace);
+      }
+
+      // Copy baked lattice texture back to CPU
+      const rawRowBytes = width * 16;
+      const alignedRowBytes = Math.ceil(rawRowBytes / 256) * 256;
+      const readBuffer = this.device.createBuffer({
+        label: 'primera-bake-lut-readback',
+        size: alignedRowBytes * height,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      tempBuffers.push(readBuffer);
+
+      encoder.copyTextureToBuffer(
+        { texture: currentTex.texture },
+        { buffer: readBuffer, bytesPerRow: alignedRowBytes, rowsPerImage: height },
+        { width, height, depthOrArrayLayers: 1 },
+      );
+      this.device.queue.submit([encoder.finish()]);
+
+      await readBuffer.mapAsync(GPUMapMode.READ);
+      const mapped = new Uint8Array(readBuffer.getMappedRange());
+      const out = new Float32Array(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        const rowSlice = new Float32Array(
+          mapped.buffer,
+          mapped.byteOffset + y * alignedRowBytes,
+          width * 4,
+        );
+        out.set(rowSlice, y * width * 4);
+      }
+      readBuffer.unmap();
+
+      const cubeText = encodeCubeLut({
+        title: title ?? `Primera Web (${inputSpace})`,
+        size,
+        data: out,
+        channels: 4,
+      });
+
+      return {
+        cubeText,
+        size,
+        inputSpace,
+        includeDisplayTransform,
+        hasSpatialWarning,
+      };
+    } finally {
+      for (const tex of tempTextures) {
+        tex.destroy();
+      }
+      for (const buf of tempBuffers) {
+        buf.destroy();
+      }
+    }
   }
 
   /**
@@ -880,6 +1529,10 @@ export class DagExecutor {
       u.buffer.destroy();
     }
     this.nodeUniformBuffers.clear();
+    for (const lut of this.lutCache.values()) {
+      lut.buffer?.destroy();
+    }
+    this.lutCache.clear();
     this.pool.destroyAll();
   }
 }

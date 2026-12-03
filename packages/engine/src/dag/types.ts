@@ -19,6 +19,27 @@ export interface DctlNode {
   params: Record<string, number>;
 }
 
+export type LutInterpolationMode = 'tetrahedral' | 'trilinear';
+
+export interface Lut3dNode {
+  id: string;
+  type: 'lut3d';
+  label: string;
+  /** Preset ID or custom identifier (e.g. 'none', 'kodak_2383', 'custom:ShowLUT.cube') */
+  lutId: string;
+  /** Raw `.cube` LUT file text; null = pass-through */
+  cubeText: string | null;
+  /** Original filename for display */
+  fileName: string | null;
+  /** Expected scene-referred working space for LUT framing (e.g. 'acescct' or 'dwg_intermediate') */
+  workingSpace: WorkingSpaceId;
+  /** Blend factor 0..1 (1 = full LUT) */
+  intensity: number;
+  /** Tetrahedral (Resolve-grade default) vs Trilinear */
+  interpolation: LutInterpolationMode;
+  bypass: boolean;
+}
+
 /**
  * Pluggable Picture Formation / Display Transform stage.
  * - `drtKind: 'dctl'` runs compiled DCTL DRTs (OpenDRT.dctl default, 2499_DRT, etc.)
@@ -36,7 +57,7 @@ export interface DisplayTransformNode {
   trcMode: DisplayTrcMode;
 }
 
-export type GraphNode = SourceNode | DctlNode | DisplayTransformNode;
+export type GraphNode = SourceNode | DctlNode | Lut3dNode | DisplayTransformNode;
 
 export interface GraphEdge {
   id: string;

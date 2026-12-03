@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Rgba32FloatTexturePool } from '../gpu/texturePool.ts';
+import { DEFAULT_CIE_GAMUTS, encodeCieGamutMask } from '../scopes/gpuScopes.ts';
 import { topologicalSortGraph, type GraphDocument } from './types.ts';
 
 describe('@primera/engine DAG & Texture Pool', () => {
@@ -101,5 +102,29 @@ describe('@primera/engine DAG & Texture Pool', () => {
     pool.pruneOtherDimensions(1920, 1080);
     expect(destroyedCount).toBe(1);
     expect(pool.getStats().availableInPool).toBe(0);
+  });
+
+  it('encodes CIE 1931 gamut overlay bitmask for all 6 working/delivery spaces', () => {
+    expect(encodeCieGamutMask(DEFAULT_CIE_GAMUTS)).toBe(0b010111); // rec709 + p3 + rec2020 + ap1
+    expect(
+      encodeCieGamutMask({
+        rec709: true,
+        p3: true,
+        rec2020: true,
+        dwg: true,
+        ap1: true,
+        ap0: true,
+      }),
+    ).toBe(0b111111);
+    expect(
+      encodeCieGamutMask({
+        rec709: false,
+        p3: false,
+        rec2020: false,
+        dwg: false,
+        ap1: false,
+        ap0: false,
+      }),
+    ).toBe(0);
   });
 });

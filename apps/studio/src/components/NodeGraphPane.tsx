@@ -33,7 +33,7 @@ interface FlowNodeData extends Record<string, unknown> {
   bypassed: boolean;
   selected: boolean;
   hasError: boolean;
-  kind: 'source' | 'dctl' | 'display_transform';
+  kind: 'source' | 'dctl' | 'lut3d' | 'display_transform';
 }
 
 function GradingFlowNode({ data }: NodeProps<Node<FlowNodeData>>) {
@@ -70,6 +70,7 @@ export function NodeGraphPane() {
   const graph = useGradingStore((s) => s.graph);
   const selectedNodeId = useGradingStore((s) => s.selectedNodeId);
   const diagnosticsByNode = useGradingStore((s) => s.diagnosticsByNode);
+  const lutMetaByNode = useGradingStore((s) => s.lutMetaByNode);
   const setSelectedNodeId = useGradingStore((s) => s.setSelectedNodeId);
   const toggleNodeBypass = useGradingStore((s) => s.toggleNodeBypass);
 
@@ -80,6 +81,15 @@ export function NodeGraphPane() {
         badge = `${n.idt} → ${graph.workingSpace === 'acescg' ? 'ACEScg' : 'DWG'}`;
       } else if (n.type === 'dctl') {
         badge = n.workingSpace === 'acescct' ? 'ACEScct' : 'DI Log';
+      } else if (n.type === 'lut3d') {
+        const meta = lutMetaByNode[n.id];
+        if (!n.cubeText) {
+          badge = 'Pass-Through';
+        } else if (meta) {
+          badge = `${meta.kind === '3d' ? `${meta.size}³` : `${meta.size} 1D`} · ${Math.round(n.intensity * 100)}%`;
+        } else {
+          badge = '3D LUT';
+        }
       } else {
         badge = 'DRT · Picture Form';
       }
@@ -89,7 +99,7 @@ export function NodeGraphPane() {
       return {
         id: n.id,
         type: 'gradingNode',
-        position: { x: 24 + idx * 215, y: 42 },
+        position: { x: 20 + idx * 198, y: 42 },
         data: {
           indexLabel: `0${idx + 1}`,
           title: n.label,
@@ -102,7 +112,7 @@ export function NodeGraphPane() {
         draggable: false,
       };
     });
-  }, [graph, selectedNodeId, diagnosticsByNode]);
+  }, [graph, selectedNodeId, diagnosticsByNode, lutMetaByNode]);
 
   const flowEdges = useMemo<Edge[]>(() => {
     return graph.edges.map((e) => ({
