@@ -23,9 +23,11 @@ export function ViewportPane({ canvasRef }: ViewportPaneProps) {
   const gpuStatus = useGradingStore((s) => s.gpuStatus);
   const gpuError = useGradingStore((s) => s.gpuError);
   const graph = useGradingStore((s) => s.graph);
+  const debugViewMode = useGradingStore((s) => s.debugViewMode);
 
   const setViewport = useGradingStore((s) => s.setViewport);
   const resetViewport = useGradingStore((s) => s.resetViewport);
+  const setDebugViewMode = useGradingStore((s) => s.setDebugViewMode);
 
   // Sync canvas backing size with DPR via ResizeObserver
   useEffect(() => {
@@ -217,6 +219,15 @@ export function ViewportPane({ canvasRef }: ViewportPaneProps) {
           <span className="hud-badge">
             {renderStats.canvasColorSpace === 'display-p3' ? 'Display P3' : 'sRGB'} · rgba32f
           </span>
+          {debugViewMode !== 'normal' && (
+            <button
+              className="hud-btn hud-btn-warn"
+              onClick={() => setDebugViewMode('normal')}
+              title="Click to return to Normal display view"
+            >
+              Overlay: {debugViewMode === 'nan_inf' ? 'NaN/Inf' : debugViewMode === 'negative' ? 'Negative' : 'False Color'} ✕
+            </button>
+          )}
         </div>
 
         <div className="hud-probe">

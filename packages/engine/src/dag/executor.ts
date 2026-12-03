@@ -11,7 +11,11 @@ import {
 import {
   compileDctl,
   type DctlCompileResult,
+  type DctlCompileStats,
+  type DctlCompileTimings,
   type DctlDiagnostic,
+  type DctlEntryKind,
+  type UniformLayout,
 } from '@primera/dctl-wgsl';
 import {
   Rgba32FloatTexturePool,
@@ -282,6 +286,115 @@ export interface BakeCubeLutResult {
   hasSpatialWarning: boolean;
 }
 
+/**
+ * WGSL compute shader for zero-full-readback GPU pixel health analysis:
+ * counts NaN, ±Inf, negative (<0), >1.0 pixels, and computes exact frame-wide
+ * finite min/max RGB via IEEE-754 order-preserving uint32 atomics into a 48-byte buffer.
+ */
+const HEALTH_COMPUTE_WGSL = `
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> stats: array<atomic<u32>, 12>;
+
+struct HealthUniforms {
+  width: u32,
+  height: u32,
+  _pad0: u32,
+  _pad1: u32,
+}
+@group(0) @binding(2) var<uniform> u: HealthUniforms;
+
+fn is_nan_f32(v: f32) -> bool {
+  return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u;
+}
+
+fn is_inf_f32(v: f32) -> bool {
+  return (bitcast<u32>(v) & 0x7fffffffu) == 0x7f800000u;
+}
+
+fn f32_to_ordered_u32(v: f32) -> u32 {
+  let b = bitcast<u32>(v);
+  if ((b & 0x80000000u) != 0u) {
+    return ~b;
+  }
+  return b ^ 0x80000000u;
+}
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= u.width || gid.y >= u.height) {
+    return;
+  }
+  let px = textureLoad(src_tex, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
+
+  let nan_px = is_nan_f32(px.r) || is_nan_f32(px.g) || is_nan_f32(px.b);
+  let inf_px = is_inf_f32(px.r) || is_inf_f32(px.g) || is_inf_f32(px.b);
+
+  if (nan_px) {
+    atomicAdd(&stats[0], 1u);
+    return;
+  }
+  if (inf_px) {
+    atomicAdd(&stats[1], 1u);
+    return;
+  }
+
+  if (px.r < -1e-6 || px.g < -1e-6 || px.b < -1e-6) {
+    atomicAdd(&stats[2], 1u);
+  }
+  if (px.r > 1.000001 || px.g > 1.000001 || px.b > 1.000001) {
+    atomicAdd(&stats[3], 1u);
+  }
+
+  let or_u = f32_to_ordered_u32(px.r);
+  let og_u = f32_to_ordered_u32(px.g);
+  let ob_u = f32_to_ordered_u32(px.b);
+
+  atomicMin(&stats[4], or_u);
+  atomicMin(&stats[5], og_u);
+  atomicMin(&stats[6], ob_u);
+  atomicMax(&stats[7], or_u);
+  atomicMax(&stats[8], og_u);
+  atomicMax(&stats[9], ob_u);
+  atomicAdd(&stats[10], 1u);
+}
+`.trim();
+
+const healthF32Scratch = new Float32Array(1);
+const healthU32Scratch = new Uint32Array(healthF32Scratch.buffer);
+
+function orderedU32ToF32(u: number): number {
+  const bits = (u & 0x80000000) !== 0 ? (u ^ 0x80000000) >>> 0 : (~u) >>> 0;
+  healthU32Scratch[0] = bits;
+  return healthF32Scratch[0]!;
+}
+
+export interface TextureHealthStats {
+  totalPixels: number;
+  validPixels: number;
+  nanCount: number;
+  infCount: number;
+  negCount: number;
+  aboveOneCount: number;
+  minRgb: readonly [number, number, number];
+  maxRgb: readonly [number, number, number];
+}
+
+export interface DctlNodeDebugInfo {
+  nodeId: string;
+  label: string;
+  ok: boolean;
+  entryKind: DctlEntryKind;
+  source: string;
+  preprocessedCode: string;
+  wgsl: string;
+  uniformLayout: UniformLayout;
+  diagnostics: DctlDiagnostic[];
+  timings: DctlCompileTimings;
+  stats: DctlCompileStats;
+  /** Packed uniform field hex representations (4-byte LE uint32 per uniform slot) */
+  packedUniformHex: string[];
+}
+
 interface CompiledDctlProgram {
   sourceHash: string;
   compileResult: DctlCompileResult;
@@ -303,8 +416,14 @@ export interface ExecutionResult {
   ungradedDisplayTexture: PooledTexture | null;
   /** Scene-referred pre-DRT texture (linear ACEScg or DWG Linear) for probing & 32f export */
   sceneLinearTexture: PooledTexture;
-  /** Log-space working texture right after the active grading node (for probing) */
+  /** Direct raw output of the active DCTL grading node (before any downstream LUT clamping) */
+  dctlOutputTexture: PooledTexture;
+  /** Working space of `dctlOutputTexture` */
+  dctlOutputSpace: WorkingSpaceId;
+  /** Log-space working texture right after the active grading chain (for probing) */
   gradingSpaceTexture: PooledTexture;
+  /** Active working space of `gradingSpaceTexture` */
+  gradingSpaceName: WorkingSpaceId;
   /** Active display canvas colorSpace derived from OpenDRT Display Encoding Preset */
   canvasColorSpace: PredefinedColorSpace;
   /** Recommended PNG color profile metadata for export */
@@ -313,6 +432,8 @@ export interface ExecutionResult {
   height: number;
   /** Per-node compiler/shader diagnostics */
   diagnosticsByNode: Record<string, DctlDiagnostic[]>;
+  /** Full developer compiler telemetry for every DCTL node in the graph */
+  dctlDebugByNode: Record<string, DctlNodeDebugInfo>;
   /** Parsed metadata for active `.cube` LUT nodes */
   lutMetaByNode: Record<string, LutNodeMeta>;
   /** Number of GPU passes actually dispatched (for dirty-subtree verification) */
@@ -323,6 +444,8 @@ export interface PixelProbeResult {
   x: number;
   y: number;
   sceneLinear: readonly [number, number, number];
+  gradingSpace: readonly [number, number, number];
+  gradingSpaceName: WorkingSpaceId;
   displayRgb: readonly [number, number, number];
 }
 
@@ -359,10 +482,15 @@ export class DagExecutor {
 
   private readonly sharedBindGroupLayout: GPUBindGroupLayout;
   private readonly lutBindGroupLayout: GPUBindGroupLayout;
+  private readonly healthBindGroupLayout: GPUBindGroupLayout;
   private readonly idtPipeline: GPUComputePipeline;
   private readonly spacePipeline: GPUComputePipeline;
   private readonly trcPipeline: GPUComputePipeline;
   private readonly lutPipeline: GPUComputePipeline;
+  private readonly healthPipeline: GPUComputePipeline;
+  private readonly healthBuffer: GPUBuffer;
+  private readonly healthReadbackBuffer: GPUBuffer;
+  private readonly healthUbo: GPUBuffer;
 
   private readonly programCache = new Map<string, CompiledDctlProgram>();
   private readonly lutCache = new Map<string, CompiledCubeLut>();
@@ -483,6 +611,59 @@ export class DagExecutor {
         entryPoint: 'main',
       },
     });
+
+    this.healthBindGroupLayout = device.createBindGroupLayout({
+      label: 'primera-health-bgl',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: 'storage' },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: 'uniform' },
+        },
+      ],
+    });
+
+    this.healthPipeline = device.createComputePipeline({
+      label: 'primera-health-pipeline',
+      layout: device.createPipelineLayout({
+        bindGroupLayouts: [this.healthBindGroupLayout],
+      }),
+      compute: {
+        module: device.createShaderModule({
+          label: 'primera-health',
+          code: HEALTH_COMPUTE_WGSL,
+        }),
+        entryPoint: 'main',
+      },
+    });
+
+    this.healthBuffer = device.createBuffer({
+      label: 'primera-health-stats',
+      size: 48,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+
+    this.healthReadbackBuffer = device.createBuffer({
+      label: 'primera-health-readback',
+      size: 48,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+
+    this.healthUbo = device.createBuffer({
+      label: 'primera-health-ubo',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
   }
 
   /**
@@ -564,6 +745,7 @@ export class DagExecutor {
       if (msg.type === 'error' || msg.type === 'warning') {
         shaderErrors.push({
           severity: msg.type,
+          stage: 'wgsl',
           line: msg.lineNum,
           column: msg.linePos,
           message: `[WGSL] ${msg.message}`,
@@ -758,6 +940,7 @@ export class DagExecutor {
     const height = this.sourceHeight;
     const ordered = topologicalSortGraph(doc);
     const diagnosticsByNode: Record<string, DctlDiagnostic[]> = {};
+    const dctlDebugByNode: Record<string, DctlNodeDebugInfo> = {};
     const lutMetaByNode: Record<string, LutNodeMeta> = {};
 
     // Pre-compile any DCTL programs and parse/upload `.cube` LUTs before recording commands
@@ -770,6 +953,31 @@ export class DagExecutor {
         if (prog.shaderErrors.length > 0) {
           diagnosticsByNode[node.id] = prog.shaderErrors;
         }
+        const effectiveParams =
+          node.type === 'display_transform'
+            ? { ...node.params, ...getOpenDrtInputSync(doc.workingSpace) }
+            : node.params;
+        const packed = prog.compileResult.packUniforms(effectiveParams, width, height);
+        const dv = new DataView(packed);
+        const packedUniformHex: string[] = [];
+        for (const f of prog.compileResult.uniformLayout.fields) {
+          const u32 = dv.getUint32(f.offsetBytes, true);
+          packedUniformHex.push(`0x${u32.toString(16).padStart(8, '0')}`);
+        }
+        dctlDebugByNode[node.id] = {
+          nodeId: node.id,
+          label: node.label,
+          ok: prog.compileResult.ok && prog.pipeline !== null,
+          entryKind: prog.compileResult.entryKind,
+          source: node.source,
+          preprocessedCode: prog.compileResult.preprocessedCode,
+          wgsl: prog.compileResult.wgsl,
+          uniformLayout: prog.compileResult.uniformLayout,
+          diagnostics: prog.shaderErrors,
+          timings: prog.compileResult.timings,
+          stats: prog.compileResult.stats,
+          packedUniformHex,
+        };
       } else if (node.type === 'lut3d' && node.cubeText) {
         const compiled = this.ensureCubeLut(node.cubeText, node.fileName ?? node.label);
         luts.set(node.id, compiled);
@@ -937,6 +1145,7 @@ export class DagExecutor {
 
     let idtOutput: { texture: PooledTexture; space: WorkingSpaceId; key: string } | null = null;
     let sceneLinearOutput: { texture: PooledTexture; space: WorkingSpaceId; key: string } | null = null;
+    let dctlDirectOutput: { texture: PooledTexture; space: WorkingSpaceId; key: string } | null = null;
     let gradingSpaceOutput: { texture: PooledTexture; space: WorkingSpaceId; key: string } | null = null;
     let finalDisplayOutput: {
       texture: PooledTexture;
@@ -1039,6 +1248,7 @@ export class DagExecutor {
 
         const outEntry = { texture: outTex, space: dctlNode.workingSpace, key: cacheKey };
         nodeOutputs.set(dctlNode.id, outEntry);
+        dctlDirectOutput = outEntry;
         gradingSpaceOutput = outEntry;
       } else if (node.type === 'lut3d') {
         const lutNode = node as Lut3dNode;
@@ -1140,12 +1350,16 @@ export class DagExecutor {
       displayTexture: finalDisplayOutput?.texture ?? fallback,
       ungradedDisplayTexture,
       sceneLinearTexture: sceneLinearOutput?.texture ?? fallback,
+      dctlOutputTexture: dctlDirectOutput?.texture ?? gradingSpaceOutput?.texture ?? fallback,
+      dctlOutputSpace: dctlDirectOutput?.space ?? gradingSpaceOutput?.space ?? doc.workingSpace,
       gradingSpaceTexture: gradingSpaceOutput?.texture ?? fallback,
+      gradingSpaceName: gradingSpaceOutput?.space ?? doc.workingSpace,
       canvasColorSpace: finalDisplayOutput?.canvasColorSpace ?? 'srgb',
       exportProfile: finalDisplayOutput?.exportProfile ?? 'srgb',
       width,
       height,
       diagnosticsByNode,
+      dctlDebugByNode,
       lutMetaByNode,
       dispatchedPasses,
     };
@@ -1474,20 +1688,83 @@ export class DagExecutor {
   }
 
   /**
-   * Read a single pixel (1x1 copy) from both scene-linear and display textures
-   * for cursor hover readouts.
+   * Run a fast GPU compute pass to count NaN, ±Inf, negative (<0), and >1.0 pixels
+   * plus exact finite min/max RGB across the entire `rgba32float` texture (48-byte readback).
+   */
+  public async analyzeTextureHealth(
+    texture: PooledTexture,
+  ): Promise<TextureHealthStats> {
+    const initData = new Uint32Array([
+      0, 0, 0, 0,
+      0xffffffff, 0xffffffff, 0xffffffff,
+      0x00000000, 0x00000000, 0x00000000,
+      0, 0,
+    ]);
+    this.device.queue.writeBuffer(this.healthBuffer, 0, initData);
+
+    const uboData = new Uint32Array([texture.width, texture.height, 0, 0]);
+    this.device.queue.writeBuffer(this.healthUbo, 0, uboData);
+
+    const bg = this.device.createBindGroup({
+      layout: this.healthBindGroupLayout,
+      entries: [
+        { binding: 0, resource: texture.view },
+        { binding: 1, resource: { buffer: this.healthBuffer } },
+        { binding: 2, resource: { buffer: this.healthUbo } },
+      ],
+    });
+
+    const enc = this.device.createCommandEncoder({ label: 'primera-health-check' });
+    const pass = enc.beginComputePass();
+    pass.setPipeline(this.healthPipeline);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(
+      Math.ceil(texture.width / 16),
+      Math.ceil(texture.height / 16),
+    );
+    pass.end();
+    enc.copyBufferToBuffer(this.healthBuffer, 0, this.healthReadbackBuffer, 0, 48);
+    this.device.queue.submit([enc.finish()]);
+
+    await this.healthReadbackBuffer.mapAsync(GPUMapMode.READ);
+    const out = new Uint32Array(this.healthReadbackBuffer.getMappedRange()).slice();
+    this.healthReadbackBuffer.unmap();
+
+    const validPixels = out[10]!;
+    const hasValid = validPixels > 0;
+    return {
+      totalPixels: texture.width * texture.height,
+      validPixels,
+      nanCount: out[0]!,
+      infCount: out[1]!,
+      negCount: out[2]!,
+      aboveOneCount: out[3]!,
+      minRgb: hasValid
+        ? [orderedU32ToF32(out[4]!), orderedU32ToF32(out[5]!), orderedU32ToF32(out[6]!)]
+        : [0, 0, 0],
+      maxRgb: hasValid
+        ? [orderedU32ToF32(out[7]!), orderedU32ToF32(out[8]!), orderedU32ToF32(out[9]!)]
+        : [0, 0, 0],
+    };
+  }
+
+  /**
+   * Read a single pixel (1x1 copy) from scene-linear, DCTL grading-space, and display textures
+   * for cursor hover readouts and DCTL developer pipeline tracing.
    */
   public async probePixel(
     x: number,
     y: number,
     sceneLinearTex: PooledTexture,
     displayTex: PooledTexture,
+    gradingSpaceTex: PooledTexture = sceneLinearTex,
+    gradingSpaceName: WorkingSpaceId = 'acescct',
   ): Promise<PixelProbeResult> {
     const cx = Math.max(0, Math.min(sceneLinearTex.width - 1, Math.floor(x)));
     const cy = Math.max(0, Math.min(sceneLinearTex.height - 1, Math.floor(y)));
 
     const readBuf = this.device.createBuffer({
-      size: 512, // 256 bytes per 1x1 copy (WebGPU alignment) * 2
+      size: 768, // 256 bytes per 1x1 copy (WebGPU alignment) * 3
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
 
@@ -1502,16 +1779,24 @@ export class DagExecutor {
       { buffer: readBuf, offset: 256, bytesPerRow: 256, rowsPerImage: 1 },
       { width: 1, height: 1, depthOrArrayLayers: 1 },
     );
+    enc.copyTextureToBuffer(
+      { texture: gradingSpaceTex.texture, origin: { x: cx, y: cy, z: 0 } },
+      { buffer: readBuf, offset: 512, bytesPerRow: 256, rowsPerImage: 1 },
+      { width: 1, height: 1, depthOrArrayLayers: 1 },
+    );
     this.device.queue.submit([enc.finish()]);
 
     await readBuf.mapAsync(GPUMapMode.READ);
     const range = readBuf.getMappedRange();
     const lin = new Float32Array(range, 0, 4);
     const disp = new Float32Array(range, 256, 4);
+    const grd = new Float32Array(range, 512, 4);
     const res: PixelProbeResult = {
       x: cx,
       y: cy,
       sceneLinear: [lin[0]!, lin[1]!, lin[2]!],
+      gradingSpace: [grd[0]!, grd[1]!, grd[2]!],
+      gradingSpaceName,
       displayRgb: [disp[0]!, disp[1]!, disp[2]!],
     };
     readBuf.unmap();
@@ -1533,6 +1818,9 @@ export class DagExecutor {
       lut.buffer?.destroy();
     }
     this.lutCache.clear();
+    this.healthBuffer.destroy();
+    this.healthReadbackBuffer.destroy();
+    this.healthUbo.destroy();
     this.pool.destroyAll();
   }
 }

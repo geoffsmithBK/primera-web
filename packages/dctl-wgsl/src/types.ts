@@ -73,11 +73,37 @@ export interface UniformLayout {
   byteSize: number;
 }
 
+export type DctlDiagnosticStage =
+  | 'preprocess'
+  | 'parse'
+  | 'codegen'
+  | 'wgsl'
+  | 'lint';
+
 export interface DctlDiagnostic {
-  severity: 'error' | 'warning';
+  severity: 'error' | 'warning' | 'info';
+  stage?: DctlDiagnosticStage;
   line: number;
   column: number;
   message: string;
+}
+
+export interface DctlCompileTimings {
+  preprocessMs: number;
+  parseMs: number;
+  codegenMs: number;
+  totalMs: number;
+}
+
+export interface DctlCompileStats {
+  sourceLines: number;
+  preprocessedLines: number;
+  wgslLines: number;
+  paramCount: number;
+  uniformByteSize: number;
+  macroCount: number;
+  functions: string[];
+  structs: string[];
 }
 
 export type DctlEntryKind = 'scalar' | 'texture';
@@ -94,10 +120,13 @@ export interface DctlCompileOptions {
 export interface DctlCompileResult {
   ok: boolean;
   wgsl: string;
+  preprocessedCode: string;
   schema: DctlUiSchema;
   uniformLayout: UniformLayout;
   entryKind: DctlEntryKind;
   diagnostics: DctlDiagnostic[];
+  timings: DctlCompileTimings;
+  stats: DctlCompileStats;
   /** Pack param values (by DCTL param name) + image width/height into uniform buffer bytes */
   packUniforms: (
     values: Record<string, number>,

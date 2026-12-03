@@ -22,6 +22,18 @@ The compiler parses C99 syntax with `web-tree-sitter` and `tree-sitter-c`.
 It extracts `DEFINE_UI_PARAMS` and `DEFINE_UI_TOOLTIP` macros to generate Inspector controls and aligned uniform buffers automatically.
 The compiler compiles `Primera.dctl`, `PrimeraHue.dctl`, `PrimeraSplit.dctl`, `PrimeraSkin.dctl`, and `OpenDRT.dctl` with zero source modifications.
 
+### DCTL Developer Workbench
+
+Primera Web includes a developer workbench for DCTL authors.
+Click `DCTL Dev` on the top bar to open the workbench beside the viewport.
+
+- **Live Source Editor:** Edit `.dctl` code directly in the browser. Press `Cmd/Ctrl+Enter` to compile and run on WebGPU immediately.
+- **Stage Diagnostics:** View line-numbered messages tagged by compiler stage (`PREPROCESS`, `PARSE`, `CODEGEN`, `WGSL`, `LINT`). Click a diagnostic to jump to that line.
+- **GPU Pixel Health:** Count `NaN`, `±Inf`, negative (`< 0.0`), and `> 1.0` pixels directly on the GPU. Examine exact frame minimum and maximum RGB values.
+- **Viewport Debug Overlays:** Switch between `Normal`, `NaN / Inf` (magenta and cyan), `Negative`, and `False Color` (exposure stops around 0.18 mid-grey).
+- **Pixel Pipeline Trace:** Move the cursor on the viewport to read DCTL output, scene-linear EV, and 10-bit display values.
+- **Shader and ABI Views:** Examine preprocessed C code, generated WGSL, and packed uniform buffer offsets with hex values.
+
 ### Scene-Referred Color Management (`@primera/color`)
 
 Primera Web enforces a scene-referred pipeline from input to display output.

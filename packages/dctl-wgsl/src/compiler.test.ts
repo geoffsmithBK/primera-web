@@ -162,8 +162,26 @@ describe('@primera/dctl-wgsl compiler', () => {
         }
       `);
       expect(res.ok).toBe(false);
-      expect(res.diagnostics.some((d) => d.message.includes('does_not_exist.h') && d.line === 2)).toBe(true);
-      expect(res.diagnostics.some((d) => d.message.includes('unknown_var') && d.line === 4)).toBe(true);
+      expect(res.diagnostics.some((d) => d.message.includes('does_not_exist.h') && d.line === 2 && d.stage === 'preprocess')).toBe(true);
+      expect(res.diagnostics.some((d) => d.message.includes('unknown_var') && d.line === 4 && d.stage === 'codegen')).toBe(true);
+    });
+
+    it('emits developer telemetry (preprocessed C, timings, stats) and non-blocking portability lint hints', () => {
+      const res = compileDctl(`
+        #define GAIN_BIAS 0.0f
+        DEFINE_UI_PARAMS(used_gain, Gain, DCTLUI_SLIDER_FLOAT, 1.0, 0.0, 2.0, 0.01)
+        DEFINE_UI_PARAMS(unused_knob, Unused, DCTLUI_SLIDER_FLOAT, 5.0, 0.0, 1.0, 0.01)
+        __DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B) {
+          return make_float3(p_R * used_gain + GAIN_BIAS, p_G * used_gain, p_B * used_gain);
+        }
+      `);
+      expect(res.ok).toBe(true);
+      expect(res.preprocessedCode).toContain('0.0f');
+      expect(res.timings.totalMs).toBeGreaterThanOrEqual(0);
+      expect(res.stats.functions).toContain('transform');
+      expect(res.stats.uniformByteSize).toBe(16);
+      expect(res.diagnostics.some((d) => d.stage === 'lint' && d.severity === 'warning' && d.message.includes('outside'))).toBe(true);
+      expect(res.diagnostics.some((d) => d.stage === 'lint' && d.severity === 'info' && d.message.includes('never referenced'))).toBe(true);
     });
   });
 });

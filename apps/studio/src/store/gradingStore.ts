@@ -10,6 +10,7 @@ import {
   type CieGamutId,
   type CieScopeSource,
   type DctlNode,
+  type DctlNodeDebugInfo,
   type DisplayTransformNode,
   type GraphDocument,
   type Lut3dNode,
@@ -18,6 +19,8 @@ import {
   type PixelProbeResult,
   type ScopeMode,
   type SourceNode,
+  type TextureHealthStats,
+  type ViewportDebugMode,
 } from '@primera/engine';
 import { create } from 'zustand';
 import {
@@ -56,12 +59,22 @@ export interface RenderStats {
   exportProfile: 'srgb' | 'display-p3' | 'none';
 }
 
+export interface PixelHealthSnapshot {
+  grading: TextureHealthStats | null;
+  scene: TextureHealthStats | null;
+  gradingSpaceName: WorkingSpaceId;
+}
+
 export interface GradingStoreState {
   graph: GraphDocument;
   selectedNodeId: string;
   dctlSchemas: Record<string, DctlUiSchema>;
+  dctlDebugByNode: Record<string, DctlNodeDebugInfo>;
   lutMetaByNode: Record<string, LutNodeMeta>;
   diagnosticsByNode: Record<string, DctlDiagnostic[]>;
+  devPanelOpen: boolean;
+  debugViewMode: ViewportDebugMode;
+  pixelHealth: PixelHealthSnapshot;
   imageMeta: LoadedImageMeta | null;
   gpuStatus: 'initializing' | 'ready' | 'unsupported' | 'error';
   gpuError: string | null;
@@ -87,6 +100,9 @@ export interface GradingStoreState {
   setDisplayTrcMode: (mode: DisplayTrcMode) => void;
   selectPrimeraPreset: (presetId: PrimeraPresetId) => void;
   loadCustomDctl: (name: string, source: string) => void;
+  updateNodeDctlSource: (nodeId: string, source: string) => void;
+  setDevPanelOpen: (open: boolean) => void;
+  setDebugViewMode: (mode: ViewportDebugMode) => void;
   selectLutPreset: (presetId: LutPresetId) => void;
   loadCustomCubeLut: (fileName: string, cubeText: string) => void;
   setLutIntensity: (nodeId: string, intensity: number) => void;
@@ -109,6 +125,8 @@ export interface GradingStoreState {
   ) => void;
   _setImageMeta: (meta: LoadedImageMeta) => void;
   _setNodeSchema: (nodeId: string, schema: DctlUiSchema) => void;
+  _setDctlDebug: (byNode: Record<string, DctlNodeDebugInfo>) => void;
+  _setPixelHealth: (health: PixelHealthSnapshot) => void;
   _setLutMeta: (byNode: Record<string, LutNodeMeta>) => void;
   _setDiagnostics: (byNode: Record<string, DctlDiagnostic[]>) => void;
   _setRenderStats: (stats: RenderStats) => void;
@@ -172,8 +190,16 @@ export const useGradingStore = create<GradingStoreState>((set) => ({
   graph: createInitialGraph(),
   selectedNodeId: 'grade',
   dctlSchemas: {},
+  dctlDebugByNode: {},
   lutMetaByNode: {},
   diagnosticsByNode: {},
+  devPanelOpen: false,
+  debugViewMode: 'normal',
+  pixelHealth: {
+    grading: null,
+    scene: null,
+    gradingSpaceName: 'acescct',
+  },
   imageMeta: null,
   gpuStatus: 'initializing',
   gpuError: null,
@@ -388,6 +414,28 @@ export const useGradingStore = create<GradingStoreState>((set) => ({
       };
     }),
 
+  updateNodeDctlSource: (nodeId, source) =>
+    set((s) => ({
+      graph: {
+        ...s.graph,
+        nodes: s.graph.nodes.map((n) =>
+          n.id === nodeId && (n.type === 'dctl' || n.type === 'display_transform')
+            ? { ...n, source }
+            : n,
+        ),
+      },
+      renderRevision: s.renderRevision + 1,
+    })),
+
+  setDevPanelOpen: (devPanelOpen) =>
+    set((s) => ({
+      devPanelOpen,
+      renderRevision: devPanelOpen ? s.renderRevision + 1 : s.renderRevision,
+    })),
+
+  setDebugViewMode: (debugViewMode) =>
+    set((s) => ({ debugViewMode, renderRevision: s.renderRevision + 1 })),
+
   selectLutPreset: (presetId) =>
     set((s) => {
       const preset = LUT_PRESETS.find((p) => p.id === presetId);
@@ -534,6 +582,10 @@ export const useGradingStore = create<GradingStoreState>((set) => ({
     set((s) => ({
       dctlSchemas: { ...s.dctlSchemas, [nodeId]: schema },
     })),
+
+  _setDctlDebug: (dctlDebugByNode) => set({ dctlDebugByNode }),
+
+  _setPixelHealth: (pixelHealth) => set({ pixelHealth }),
 
   _setLutMeta: (lutMetaByNode) => set({ lutMetaByNode }),
 

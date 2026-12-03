@@ -31,6 +31,9 @@ export function TopBar({ onOpenExport }: TopBarProps) {
   const viewport = useGradingStore((s) => s.viewport);
   const renderStats = useGradingStore((s) => s.renderStats);
   const gpuStatus = useGradingStore((s) => s.gpuStatus);
+  const devPanelOpen = useGradingStore((s) => s.devPanelOpen);
+  const diagnosticsByNode = useGradingStore((s) => s.diagnosticsByNode);
+  const pixelHealth = useGradingStore((s) => s.pixelHealth);
 
   const setSourceIdt = useGradingStore((s) => s.setSourceIdt);
   const setWorkingSpace = useGradingStore((s) => s.setWorkingSpace);
@@ -38,6 +41,14 @@ export function TopBar({ onOpenExport }: TopBarProps) {
   const toggleNodeBypass = useGradingStore((s) => s.toggleNodeBypass);
   const setDisplayTrcMode = useGradingStore((s) => s.setDisplayTrcMode);
   const setViewport = useGradingStore((s) => s.setViewport);
+  const setDevPanelOpen = useGradingStore((s) => s.setDevPanelOpen);
+
+  const totalErrors = Object.values(diagnosticsByNode).reduce(
+    (sum, list) => sum + list.filter((d) => d.severity === 'error').length,
+    0,
+  );
+  const totalNans =
+    (pixelHealth.grading?.nanCount ?? 0) + (pixelHealth.grading?.infCount ?? 0);
 
   const sourceNode = graph.nodes.find((n): n is SourceNode => n.type === 'source');
   const gradeNode = graph.nodes.find((n) => n.id === 'grade');
@@ -209,6 +220,25 @@ export function TopBar({ onOpenExport }: TopBarProps) {
           title="Toggle A/B split wipe (S)"
         >
           A/B Split
+        </button>
+
+        <button
+          className={`btn btn-toggle ${
+            totalErrors > 0 || totalNans > 0
+              ? 'is-active-warn'
+              : devPanelOpen
+                ? 'is-active'
+                : ''
+          }`}
+          onClick={() => setDevPanelOpen(!devPanelOpen)}
+          title="Toggle DCTL Developer Workbench (Live Source, WGSL, Uniforms, NaN/Inf Health)"
+        >
+          DCTL Dev
+          {(totalErrors > 0 || totalNans > 0) && (
+            <span className="dev-btn-badge">
+              {totalErrors > 0 ? `${totalErrors}E` : 'NaN'}
+            </span>
+          )}
         </button>
 
         <button

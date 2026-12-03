@@ -20,6 +20,7 @@ export interface PreprocessResult {
   code: string;
   schema: DctlUiSchema;
   diagnostics: DctlDiagnostic[];
+  macroCount: number;
 }
 
 /**
@@ -822,6 +823,7 @@ export function preprocessDctl(
   return {
     code: outputLines.join('\n'),
     schema,
-    diagnostics,
+    diagnostics: diagnostics.map((d) => ({ ...d, stage: d.stage ?? 'preprocess' })),
+    macroCount: macros.size,
   };
 }

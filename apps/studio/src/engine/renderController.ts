@@ -60,11 +60,13 @@ export class StudioRenderController {
 
   private rafId: number | null = null;
   private isRendering = false;
+  private inFlightRender: Promise<ExecutionResult | null> | null = null;
   private pendingRerender = false;
   private lastExecution: ExecutionResult | null = null;
   private unsubscribeStore: (() => void) | null = null;
   private initialized = false;
   private probing = false;
+  private healthRunning = false;
 
   public async initialize(
     viewportCanvas: HTMLCanvasElement,
@@ -156,110 +158,125 @@ export class StudioRenderController {
     }
     if (!this.executor.hasSourceImage()) return null;
 
-    if (this.isRendering) {
+    if (this.isRendering && this.inFlightRender) {
       this.pendingRerender = true;
-      return this.lastExecution;
+      await this.inFlightRender;
+      return this.renderFrame();
     }
 
     this.isRendering = true;
-    const t0 = performance.now();
-    try {
-      const state = useGradingStore.getState();
+    const run = (async (): Promise<ExecutionResult | null> => {
+      const t0 = performance.now();
+      try {
+        const state = useGradingStore.getState();
 
-      // Ensure schemas stay synced when user switches presets or drops a custom DCTL
-      for (const node of state.graph.nodes) {
-        if (node.type === 'dctl' || (node.type === 'display_transform' && node.drtKind === 'dctl')) {
-          const prog = await this.executor.ensureDctlProgram(node.source, node.label);
-          if (state.dctlSchemas[node.id] !== prog.compileResult.schema) {
-            state._setNodeSchema(node.id, prog.compileResult.schema);
+        // Ensure schemas stay synced when user switches presets or drops a custom DCTL
+        for (const node of state.graph.nodes) {
+          if (node.type === 'dctl' || (node.type === 'display_transform' && node.drtKind === 'dctl')) {
+            const prog = await this.executor!.ensureDctlProgram(node.source, node.label);
+            if (state.dctlSchemas[node.id] !== prog.compileResult.schema) {
+              state._setNodeSchema(node.id, prog.compileResult.schema);
+            }
           }
         }
-      }
 
-      const exec = await this.executor.execute(state.graph, {
-        includeUngradedComparison: state.viewport.splitEnabled,
-      });
-      this.lastExecution = exec;
+        const exec = await this.executor!.execute(state.graph, {
+          includeUngradedComparison: state.viewport.splitEnabled,
+        });
+        this.lastExecution = exec;
 
-      const vpW = Math.max(1, this.viewportCanvas?.width ?? 1);
-      const vpH = Math.max(1, this.viewportCanvas?.height ?? 1);
-      this.viewportRenderer.render(
-        exec.displayTexture,
-        exec.ungradedDisplayTexture,
-        vpW,
-        vpH,
-        {
-          ...state.viewport,
-          canvasColorSpace: exec.canvasColorSpace,
-        },
-      );
-
-      const scW = Math.max(1, this.scopeCanvas?.width ?? 1);
-      const scH = Math.max(1, this.scopeCanvas?.height ?? 1);
-
-      let scopeTex = exec.displayTexture;
-      let cieParams: CieScopeParams | undefined;
-      if (state.scopeMode === 'cie1931') {
-        const outputNode = state.graph.nodes.find(
-          (n): n is DisplayTransformNode => n.type === 'display_transform',
+        const vpW = Math.max(1, this.viewportCanvas?.width ?? 1);
+        const vpH = Math.max(1, this.viewportCanvas?.height ?? 1);
+        this.viewportRenderer!.render(
+          exec.displayTexture,
+          exec.ungradedDisplayTexture,
+          vpW,
+          vpH,
+          {
+            ...state.viewport,
+            canvasColorSpace: exec.canvasColorSpace,
+            debugMode: state.debugViewMode,
+          },
+          exec.dctlOutputTexture,
+          exec.sceneLinearTexture,
         );
-        const useSceneTap = state.cieSource === 'scene' || Boolean(outputNode?.bypass);
-        if (useSceneTap) {
-          scopeTex = exec.sceneLinearTexture;
-          cieParams = {
-            decodeMode: 'linear',
-            decodeGamma: 1.0,
-            rgbToXyz: state.graph.workingSpace === 'acescg' ? XYZ_AP1 : XYZ_DWG,
-            gamuts: state.cieGamuts,
-          };
-        } else {
-          const presetIdx = Math.trunc(outputNode?.params['display_encoding_preset'] ?? 1);
-          const displayMeta = getOpenDrtDisplayMeta(presetIdx);
-          const isColorSyncSrgb =
-            outputNode?.trcMode === 'colorsync_srgb' &&
-            displayMeta.openDrtPowerGamma !== null;
-          cieParams = {
-            decodeMode: isColorSyncSrgb ? 'srgb' : 'power',
-            decodeGamma: displayMeta.openDrtPowerGamma ?? 2.2,
-            rgbToXyz:
-              exec.canvasColorSpace === 'display-p3' ? XYZ_P3D65 : XYZ_REC709,
-            gamuts: state.cieGamuts,
-          };
+
+        const scW = Math.max(1, this.scopeCanvas?.width ?? 1);
+        const scH = Math.max(1, this.scopeCanvas?.height ?? 1);
+
+        let scopeTex = exec.displayTexture;
+        let cieParams: CieScopeParams | undefined;
+        if (state.scopeMode === 'cie1931') {
+          const outputNode = state.graph.nodes.find(
+            (n): n is DisplayTransformNode => n.type === 'display_transform',
+          );
+          const useSceneTap = state.cieSource === 'scene' || Boolean(outputNode?.bypass);
+          if (useSceneTap) {
+            scopeTex = exec.sceneLinearTexture;
+            cieParams = {
+              decodeMode: 'linear',
+              decodeGamma: 1.0,
+              rgbToXyz: state.graph.workingSpace === 'acescg' ? XYZ_AP1 : XYZ_DWG,
+              gamuts: state.cieGamuts,
+            };
+          } else {
+            const presetIdx = Math.trunc(outputNode?.params['display_encoding_preset'] ?? 1);
+            const displayMeta = getOpenDrtDisplayMeta(presetIdx);
+            const isColorSyncSrgb =
+              outputNode?.trcMode === 'colorsync_srgb' &&
+              displayMeta.openDrtPowerGamma !== null;
+            cieParams = {
+              decodeMode: isColorSyncSrgb ? 'srgb' : 'power',
+              decodeGamma: displayMeta.openDrtPowerGamma ?? 2.2,
+              rgbToXyz:
+                exec.canvasColorSpace === 'display-p3' ? XYZ_P3D65 : XYZ_REC709,
+              gamuts: state.cieGamuts,
+            };
+          }
+        }
+
+        this.scopesRenderer!.render(
+          scopeTex,
+          state.scopeMode,
+          scW,
+          scH,
+          state.scopeGain,
+          cieParams,
+        );
+
+        const elapsed = performance.now() - t0;
+        const poolStats = this.executor!.pool.getStats();
+
+        // Only update React store diagnostics/stats when changed to keep React idle
+        state._setDiagnostics(exec.diagnosticsByNode);
+        state._setDctlDebug(exec.dctlDebugByNode);
+        state._setLutMeta(exec.lutMetaByNode);
+        state._setRenderStats({
+          lastDispatchedPasses: exec.dispatchedPasses,
+          lastFrameMs: elapsed,
+          poolAllocated: poolStats.totalAllocated,
+          poolRecycled: poolStats.recycleHits,
+          canvasColorSpace: exec.canvasColorSpace,
+          exportProfile: exec.exportProfile,
+        });
+
+        if (state.devPanelOpen && !this.healthRunning) {
+          void this.refreshPixelHealth();
+        }
+
+        return exec;
+      } finally {
+        this.isRendering = false;
+        this.inFlightRender = null;
+        if (this.pendingRerender) {
+          this.pendingRerender = false;
+          this.scheduleFrame();
         }
       }
+    })();
 
-      this.scopesRenderer.render(
-        scopeTex,
-        state.scopeMode,
-        scW,
-        scH,
-        state.scopeGain,
-        cieParams,
-      );
-
-      const elapsed = performance.now() - t0;
-      const poolStats = this.executor.pool.getStats();
-
-      // Only update React store diagnostics/stats when changed to keep React idle
-      state._setDiagnostics(exec.diagnosticsByNode);
-      state._setLutMeta(exec.lutMetaByNode);
-      state._setRenderStats({
-        lastDispatchedPasses: exec.dispatchedPasses,
-        lastFrameMs: elapsed,
-        poolAllocated: poolStats.totalAllocated,
-        poolRecycled: poolStats.recycleHits,
-        canvasColorSpace: exec.canvasColorSpace,
-        exportProfile: exec.exportProfile,
-      });
-
-      return exec;
-    } finally {
-      this.isRendering = false;
-      if (this.pendingRerender) {
-        this.pendingRerender = false;
-        this.scheduleFrame();
-      }
-    }
+    this.inFlightRender = run;
+    return run;
   }
 
   public loadDecodedImage(image: DecodedImage, suggestedIdt?: IdtId): void {
@@ -360,10 +377,36 @@ export class StudioRenderController {
         pt.y,
         this.lastExecution.sceneLinearTexture,
         this.lastExecution.displayTexture,
+        this.lastExecution.gradingSpaceTexture,
+        this.lastExecution.gradingSpaceName,
       );
       useGradingStore.getState().setPixelProbe(result);
     } finally {
       this.probing = false;
+    }
+  }
+
+  /**
+   * Run GPU pixel health analysis (NaN, ±Inf, negative, >1.0, exact min/max RGB)
+   * on both the active DCTL working-space output and scene-linear output.
+   */
+  public async refreshPixelHealth() {
+    if (!this.executor || !this.lastExecution) return null;
+    if (this.healthRunning) return useGradingStore.getState().pixelHealth;
+    this.healthRunning = true;
+    try {
+      const exec = this.lastExecution;
+      const grading = await this.executor.analyzeTextureHealth(exec.dctlOutputTexture);
+      const scene = await this.executor.analyzeTextureHealth(exec.sceneLinearTexture);
+      const snapshot = {
+        grading,
+        scene,
+        gradingSpaceName: exec.dctlOutputSpace,
+      };
+      useGradingStore.getState()._setPixelHealth(snapshot);
+      return snapshot;
+    } finally {
+      this.healthRunning = false;
     }
   }
 

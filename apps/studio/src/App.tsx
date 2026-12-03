@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { DctlDevPane } from './components/DctlDevPane.tsx';
 import { ExportModal } from './components/ExportModal.tsx';
 import { InspectorPane } from './components/InspectorPane.tsx';
 import { NodeGraphPane } from './components/NodeGraphPane.tsx';
@@ -11,9 +12,11 @@ import { useGradingStore } from './store/gradingStore.ts';
 const LAYOUT_STORAGE_KEY = 'primera_studio_layout_v1';
 const DEFAULT_DOCK_HEIGHT = 240;
 const DEFAULT_INSPECTOR_WIDTH = 340;
+const DEFAULT_DEV_WIDTH = 420;
 const MIN_DOCK_HEIGHT = 140;
 const MIN_VIEWPORT_HEIGHT = 200;
 const MIN_INSPECTOR_WIDTH = 260;
+const MIN_DEV_WIDTH = 300;
 const MIN_LEFT_WIDTH = 420;
 
 function clampDockHeight(h: number): number {
@@ -24,6 +27,11 @@ function clampDockHeight(h: number): number {
 function clampInspectorWidth(w: number): number {
   const maxW = Math.min(680, Math.max(MIN_INSPECTOR_WIDTH, window.innerWidth - MIN_LEFT_WIDTH));
   return Math.round(Math.min(maxW, Math.max(MIN_INSPECTOR_WIDTH, w)));
+}
+
+function clampDevWidth(w: number, inspectorW: number): number {
+  const maxW = Math.min(660, Math.max(MIN_DEV_WIDTH, window.innerWidth - inspectorW - 360));
+  return Math.round(Math.min(maxW, Math.max(MIN_DEV_WIDTH, w)));
 }
 
 function loadSavedLayout(): { dockHeight: number; inspectorWidth: number } {
@@ -59,12 +67,17 @@ export function App() {
   const scopeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
 
+  const devPanelOpen = useGradingStore((s) => s.devPanelOpen);
+
   const initialLayout = useRef(loadSavedLayout());
   const [dockHeight, setDockHeight] = useState(initialLayout.current.dockHeight);
   const [inspectorWidth, setInspectorWidth] = useState(
     initialLayout.current.inspectorWidth,
   );
-  const [activeSplitter, setActiveSplitter] = useState<'dock' | 'inspector' | null>(
+  const [devWidth, setDevWidth] = useState(() =>
+    clampDevWidth(DEFAULT_DEV_WIDTH, initialLayout.current.inspectorWidth),
+  );
+  const [activeSplitter, setActiveSplitter] = useState<'dock' | 'inspector' | 'dev' | null>(
     null,
   );
 
@@ -189,15 +202,47 @@ export function App() {
     [inspectorWidth],
   );
 
+  const handleDevSplitterDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const target = e.currentTarget;
+      target.setPointerCapture(e.pointerId);
+      setActiveSplitter('dev');
+
+      const startX = e.clientX;
+      const startW = devWidth;
+
+      const onMove = (ev: PointerEvent) => {
+        const delta = startX - ev.clientX;
+        setDevWidth(clampDevWidth(startW + delta, inspectorWidth));
+      };
+      const onUp = () => {
+        setActiveSplitter(null);
+        target.removeEventListener('pointermove', onMove);
+        target.removeEventListener('pointerup', onUp);
+        target.removeEventListener('pointercancel', onUp);
+      };
+
+      target.addEventListener('pointermove', onMove);
+      target.addEventListener('pointerup', onUp);
+      target.addEventListener('pointercancel', onUp);
+    },
+    [devWidth, inspectorWidth],
+  );
+
+  const mainGridColumns = devPanelOpen
+    ? `minmax(0, 1fr) 5px ${clampDevWidth(devWidth, inspectorWidth)}px 5px ${inspectorWidth}px`
+    : `minmax(0, 1fr) 5px ${inspectorWidth}px`;
+
   return (
     <div
-      className={`studio-shell ${activeSplitter ? `is-resizing-${activeSplitter}` : ''}`}
+      className={`studio-shell ${activeSplitter ? `is-resizing-${activeSplitter === 'dev' ? 'inspector' : activeSplitter}` : ''}`}
     >
       <TopBar onOpenExport={() => setExportOpen(true)} />
       <main
         className="studio-main"
         style={{
-          gridTemplateColumns: `minmax(0, 1fr) 5px ${inspectorWidth}px`,
+          gridTemplateColumns: mainGridColumns,
         }}
       >
         <div className="studio-left">
@@ -216,6 +261,22 @@ export function App() {
             <ScopesPane canvasRef={scopeCanvasRef} />
           </div>
         </div>
+        {devPanelOpen && (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize DCTL developer workbench"
+              title="Drag to resize DCTL Dev Workbench (double-click to reset)"
+              className={`splitter splitter-v ${activeSplitter === 'dev' ? 'is-dragging' : ''}`}
+              onPointerDown={handleDevSplitterDown}
+              onDoubleClick={() =>
+                setDevWidth(clampDevWidth(DEFAULT_DEV_WIDTH, inspectorWidth))
+              }
+            />
+            <DctlDevPane />
+          </>
+        )}
         <div
           role="separator"
           aria-orientation="vertical"

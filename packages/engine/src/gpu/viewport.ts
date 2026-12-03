@@ -1,5 +1,7 @@
 import type { PooledTexture } from './texturePool.ts';
 
+export type ViewportDebugMode = 'normal' | 'nan_inf' | 'negative' | 'false_color';
+
 export interface ViewportDrawOptions {
   /** Zoom multiplier (1.0 = fit-to-canvas) */
   zoom: number;
@@ -14,6 +16,8 @@ export interface ViewportDrawOptions {
   dither: boolean;
   /** Target WebGPU canvas color space synced to OpenDRT display encoding */
   canvasColorSpace: PredefinedColorSpace;
+  /** Optional DCTL developer visual diagnostic overlay */
+  debugMode?: ViewportDebugMode;
 }
 
 const VIEWPORT_SHADER_WGSL = `
@@ -28,13 +32,15 @@ struct ViewportUniforms {
   split_enabled: f32,
   split_pos: f32,
   dither_enabled: f32,
-  _pad0: f32,
+  debug_mode: f32, // 0=normal, 1=nan_inf, 2=negative, 3=false_color
   _pad1: f32,
 }
 
 @group(0) @binding(0) var graded_tex: texture_2d<f32>;
 @group(0) @binding(1) var ungraded_tex: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> u: ViewportUniforms;
+@group(0) @binding(3) var inspect_tex: texture_2d<f32>;
+@group(0) @binding(4) var scene_tex: texture_2d<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -54,6 +60,20 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
   // Top-down UV (0,0 top-left -> 1,1 bottom-right)
   out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
   return out;
+}
+
+fn is_nan_f32(v: f32) -> bool {
+  return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u;
+}
+
+fn is_inf_f32(v: f32) -> bool {
+  return (bitcast<u32>(v) & 0x7fffffffu) == 0x7f800000u;
+}
+
+fn load_nearest(tex: texture_2d<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec4<f32> {
+  let max_i = vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1);
+  let p = clamp(vec2<i32>(floor(uv * dims)), vec2<i32>(0), max_i);
+  return textureLoad(tex, p, 0);
 }
 
 fn sample_bilinear(tex: texture_2d<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec4<f32> {
@@ -82,6 +102,27 @@ fn tpdf_dither(pixel_pos: vec2<f32>) -> vec3<f32> {
   let n2 = ign(pixel_pos + vec2<f32>(17.0, 31.0));
   let t = (n1 - n2) / 255.0;
   return vec3<f32>(t, t, t);
+}
+
+fn false_color_from_scene_rgb(srgb_lin: vec3<f32>) -> vec3<f32> {
+  let y = 0.272229 * srgb_lin.r + 0.674082 * srgb_lin.g + 0.053689 * srgb_lin.b;
+  if (is_nan_f32(y)) {
+    return vec3<f32>(1.0, 0.0, 0.9);
+  }
+  if (y <= 0.0) {
+    return vec3<f32>(0.22, 0.04, 0.45);
+  }
+  let stops = log2(max(y, 1e-6) / 0.18);
+  if (stops < -5.0) { return vec3<f32>(0.22, 0.04, 0.45); } // crushed black
+  if (stops < -3.0) { return vec3<f32>(0.06, 0.22, 0.80); } // deep shadow
+  if (stops < -1.8) { return vec3<f32>(0.08, 0.68, 0.86); } // shadow
+  if (stops >= -0.45 && stops <= 0.45) { return vec3<f32>(0.22, 0.84, 0.36); } // 18% mid-grey
+  if (stops > 0.65 && stops <= 1.45) { return vec3<f32>(0.95, 0.56, 0.72); }   // skin key (+1 EV)
+  if (stops > 2.5 && stops <= 4.0) { return vec3<f32>(0.96, 0.84, 0.18); }     // high key
+  if (stops > 4.0) { return vec3<f32>(0.95, 0.14, 0.14); }                     // HDR peak / clip
+  // Smooth monochrome ramp between diagnostic bands
+  let g = clamp((stops + 5.5) / 10.0, 0.06, 0.92);
+  return vec3<f32>(g, g, g);
 }
 
 @fragment
@@ -115,7 +156,43 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   }
 
   var rgb = clamp(px.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-  if (u.dither_enabled > 0.5) {
+
+  if (!use_ungraded && u.debug_mode > 0.5) {
+    let raw_g = load_nearest(inspect_tex, img_uv, dims).rgb;
+    let raw_s = load_nearest(scene_tex, img_uv, dims).rgb;
+    let disp_luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+
+    if (u.debug_mode < 1.5) {
+      // Mode 1: NaN (electric magenta) / Inf (electric cyan) highlight
+      let has_nan = is_nan_f32(raw_g.r) || is_nan_f32(raw_g.g) || is_nan_f32(raw_g.b) ||
+                    is_nan_f32(raw_s.r) || is_nan_f32(raw_s.g) || is_nan_f32(raw_s.b) ||
+                    is_nan_f32(px.r) || is_nan_f32(px.g) || is_nan_f32(px.b);
+      let has_inf = is_inf_f32(raw_g.r) || is_inf_f32(raw_g.g) || is_inf_f32(raw_g.b) ||
+                    is_inf_f32(raw_s.r) || is_inf_f32(raw_s.g) || is_inf_f32(raw_s.b);
+      if (has_nan) {
+        rgb = vec3<f32>(1.0, 0.0, 0.90);
+      } else if (has_inf) {
+        rgb = vec3<f32>(0.0, 1.0, 1.0);
+      } else {
+        rgb = vec3<f32>(disp_luma * 0.42);
+      }
+    } else if (u.debug_mode < 2.5) {
+      // Mode 2: Negative channel (< 0.0) highlight in DCTL working space or scene linear
+      let min_v = min(min(raw_g.r, min(raw_g.g, raw_g.b)), min(raw_s.r, min(raw_s.g, raw_s.b)));
+      let has_nan = is_nan_f32(raw_g.r) || is_nan_f32(raw_g.g) || is_nan_f32(raw_g.b);
+      if (has_nan) {
+        rgb = vec3<f32>(1.0, 0.0, 0.90);
+      } else if (min_v < -1e-6) {
+        let strength = clamp(0.45 + abs(min_v) * 4.0, 0.45, 1.0);
+        rgb = mix(vec3<f32>(0.22, 0.42, 1.0), vec3<f32>(0.45, 0.85, 1.0), strength);
+      } else {
+        rgb = vec3<f32>(disp_luma * 0.42);
+      }
+    } else {
+      // Mode 3: Scene-Linear Exposure False Color (centered at 0.18 mid-grey)
+      rgb = false_color_from_scene_rgb(raw_s);
+    }
+  } else if (u.dither_enabled > 0.5) {
     rgb = clamp(rgb + tpdf_dither(in.pos.xy), vec3<f32>(0.0), vec3<f32>(1.0));
   }
 
@@ -128,10 +205,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 `.trim();
 
+function debugModeToFloat(mode: ViewportDebugMode | undefined): number {
+  switch (mode) {
+    case 'nan_inf': return 1.0;
+    case 'negative': return 2.0;
+    case 'false_color': return 3.0;
+    default: return 0.0;
+  }
+}
+
 /**
  * Full-frame WebGPU viewport presenter.
- * Downcasts `rgba32float` only at presentation with optional TPDF dithering and
- * automatic `'srgb'` / `'display-p3'` canvas color-space synchronization.
+ * Downcasts `rgba32float` only at presentation with optional TPDF dithering,
+ * automatic `'srgb'` / `'display-p3'` canvas color-space synchronization,
+ * and DCTL developer diagnostic overlays (`NaN/Inf`, `Negative`, `False Color`).
  */
 export class ViewportRenderer {
   private readonly device: GPUDevice;
@@ -174,6 +261,16 @@ export class ViewportRenderer {
           binding: 2,
           visibility: GPUShaderStage.FRAGMENT,
           buffer: { type: 'uniform' },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
         },
       ],
     });
@@ -221,6 +318,8 @@ export class ViewportRenderer {
     canvasWidth: number,
     canvasHeight: number,
     options: ViewportDrawOptions,
+    inspectTexture?: PooledTexture | null,
+    sceneTexture?: PooledTexture | null,
   ): void {
     this.configureCanvas(options.canvasColorSpace);
 
@@ -235,7 +334,7 @@ export class ViewportRenderer {
     u[7] = options.splitEnabled && ungradedTexture ? 1.0 : 0.0;
     u[8] = options.splitPosition;
     u[9] = options.dither ? 1.0 : 0.0;
-    u[10] = 0;
+    u[10] = debugModeToFloat(options.debugMode);
     u[11] = 0;
     this.device.queue.writeBuffer(this.uniformBuffer, 0, u);
 
@@ -245,6 +344,8 @@ export class ViewportRenderer {
         { binding: 0, resource: gradedTexture.view },
         { binding: 1, resource: (ungradedTexture ?? gradedTexture).view },
         { binding: 2, resource: { buffer: this.uniformBuffer } },
+        { binding: 3, resource: (inspectTexture ?? gradedTexture).view },
+        { binding: 4, resource: (sceneTexture ?? gradedTexture).view },
       ],
     });
 

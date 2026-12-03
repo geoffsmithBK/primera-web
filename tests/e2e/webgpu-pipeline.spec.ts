@@ -66,6 +66,10 @@ interface EngineHandle {
     hasSpatialWarning: boolean;
   }>;
   loadCubeLutText: (fileName: string, cubeText: string) => void;
+  refreshPixelHealth: () => Promise<{
+    grading: { nanCount: number; infCount: number; negCount: number; totalPixels: number } | null;
+    scene: { nanCount: number; infCount: number; negCount: number; totalPixels: number } | null;
+  } | null>;
 }
 
 test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
@@ -516,7 +520,38 @@ test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
     expect(triPixel[1]).toBeCloseTo(0.55, 3);
     expect(triPixel[2]).toBeCloseTo(0.5, 3);
 
-    // 10. Verify zero console errors & zero uncaught page errors throughout entire session
+    // 10. Verify DCTL Developer Workbench: live DCTL edit -> GPU NaN detection -> overlay -> WGSL/Uniforms tabs
+    await page.getByRole('button', { name: 'DCTL Dev' }).click();
+    await page.getByRole('tab', { name: 'Source' }).click();
+    const nanDctl = [
+      'DEFINE_UI_PARAMS(gain, Gain, DCTLUI_SLIDER_FLOAT, 1.0, 0.0, 4.0, 0.01)',
+      '__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B) {',
+      '  float z = 0.0f;',
+      '  if (p_X < p_Width / 2) return make_float3(z / z, p_G, p_B);',
+      '  return make_float3(p_R * gain, p_G * gain, p_B * gain);',
+      '}',
+    ].join('\n');
+    await page.getByLabel('Live DCTL Source Editor').fill(nanDctl);
+    await page.getByRole('button', { name: 'Compile & Run' }).click();
+    await page.getByRole('tab', { name: /Health & Diag/ }).click();
+    await page.getByRole('button', { name: 'NaN / Inf', exact: true }).click();
+
+    const nanHealth = await page.evaluate(async () => {
+      const eng = (window as unknown as { __PRIMERA_ENGINE__: EngineHandle }).__PRIMERA_ENGINE__;
+      await eng.renderFrame();
+      return eng.refreshPixelHealth();
+    });
+    expect(nanHealth?.grading?.nanCount).toBe(128); // left half of 16x16 image = 8*16 = 128 NaN pixels!
+    await page.screenshot({ path: 'test-results/studio-dctl-dev.png' });
+
+    // Inspect WGSL, Preproc C, and Uniforms tabs cleanly
+    await page.getByRole('tab', { name: 'WGSL' }).click();
+    await expect(page.locator('.dev-code-pre')).toContainText('dctl_u_transform');
+    await page.getByRole('tab', { name: 'Preproc C' }).click();
+    await page.getByRole('tab', { name: 'Uniforms' }).click();
+    await expect(page.locator('.dev-ubo-table')).toContainText('gain');
+
+    // 11. Verify zero console errors & zero uncaught page errors throughout entire session
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });

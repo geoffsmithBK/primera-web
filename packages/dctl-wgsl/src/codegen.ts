@@ -232,6 +232,8 @@ export interface CodegenResult {
   wgsl: string;
   entryKind: DctlEntryKind;
   diagnostics: DctlDiagnostic[];
+  functions: string[];
+  structs: string[];
 }
 
 export class DctlWgslCodegen {
@@ -268,9 +270,10 @@ export class DctlWgslCodegen {
     }
   }
 
-  private error(node: TSNode, message: string): void {
+  private error(node: TSNode, message: string, stage: 'parse' | 'codegen' = 'codegen'): void {
     this.diagnostics.push({
       severity: 'error',
+      stage,
       line: node.startPosition.row + 1,
       column: node.startPosition.column + 1,
       message,
@@ -280,6 +283,7 @@ export class DctlWgslCodegen {
   private warn(node: TSNode, message: string): void {
     this.diagnostics.push({
       severity: 'warning',
+      stage: 'codegen',
       line: node.startPosition.row + 1,
       column: node.startPosition.column + 1,
       message,
@@ -572,6 +576,8 @@ export class DctlWgslCodegen {
       wgsl: sections.join('\n\n') + '\n',
       entryKind,
       diagnostics: this.diagnostics,
+      functions: Array.from(this.funcs.keys()),
+      structs: Array.from(this.structs.keys()),
     };
   }
 

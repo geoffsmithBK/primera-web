@@ -189,6 +189,7 @@ export function InspectorPane() {
   const resetNodeParams = useGradingStore((s) => s.resetNodeParams);
   const toggleNodeBypass = useGradingStore((s) => s.toggleNodeBypass);
   const setDisplayTrcMode = useGradingStore((s) => s.setDisplayTrcMode);
+  const setDevPanelOpen = useGradingStore((s) => s.setDevPanelOpen);
 
   const node = graph.nodes.find((n) => n.id === selectedNodeId) ?? graph.nodes[1]!;
   const schema = dctlSchemas[node.id];
@@ -313,6 +314,15 @@ export function InspectorPane() {
 
         {(node.type === 'dctl' || node.type === 'lut3d' || node.type === 'display_transform') && (
           <div className="inspector-actions">
+            {(node.type === 'dctl' || node.type === 'display_transform') && (
+              <button
+                className="btn-mini"
+                onClick={() => setDevPanelOpen(true)}
+                title="Open DCTL Developer Workbench for this node"
+              >
+                Dev
+              </button>
+            )}
             <button
               className={`btn-mini ${node.bypass ? 'is-warn' : ''}`}
               onClick={() => toggleNodeBypass(node.id)}
