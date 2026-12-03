@@ -250,7 +250,15 @@ body,
   -webkit-user-select: none;
 }
 
-/* ── Main Grid ───────────────────────────────────────────────────────────── */
+/* ── Main Workspace & Top Grid ───────────────────────────────────────────── */
+.studio-workspace {
+  flex: 1 1 0%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .studio-main {
   flex: 1 1 0%;
   min-height: 0;
@@ -507,13 +515,14 @@ body,
   font-family: var(--sans);
 }
 
-/* ── Bottom Dock (Node Graph + GPU Scopes) ───────────────────────────────── */
+/* ── Full-Width Bottom Dock (Node Graph + GPU Scopes) ────────────────────── */
 .studio-dock {
   flex: 0 0 auto;
-  height: 240px;
+  width: 100%;
+  height: 33vh;
   background: var(--bg-1);
   display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
   grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
 }
@@ -882,7 +891,8 @@ body,
 }
 
 .inspector-body {
-  flex: 1;
+  flex: 1 1 0%;
+  min-height: 0;
   overflow-y: auto;
   padding: 10px 12px 18px;
   display: flex;

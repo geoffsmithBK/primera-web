@@ -9,8 +9,8 @@ import { ViewportPane } from './components/ViewportPane.tsx';
 import { studioController } from './engine/renderController.ts';
 import { useGradingStore } from './store/gradingStore.ts';
 
-const LAYOUT_STORAGE_KEY = 'primera_studio_layout_v1';
-const DEFAULT_DOCK_HEIGHT = 240;
+const LAYOUT_STORAGE_KEY = 'primera_studio_layout_v2';
+const DEFAULT_DOCK_RATIO = 0.33;
 const DEFAULT_INSPECTOR_WIDTH = 340;
 const DEFAULT_DEV_WIDTH = 420;
 const MIN_DOCK_HEIGHT = 140;
@@ -24,6 +24,10 @@ function clampDockHeight(h: number): number {
   return Math.round(Math.min(maxH, Math.max(MIN_DOCK_HEIGHT, h)));
 }
 
+function defaultDockHeight(): number {
+  return clampDockHeight(Math.round(window.innerHeight * DEFAULT_DOCK_RATIO));
+}
+
 function clampInspectorWidth(w: number): number {
   const maxW = Math.min(680, Math.max(MIN_INSPECTOR_WIDTH, window.innerWidth - MIN_LEFT_WIDTH));
   return Math.round(Math.min(maxW, Math.max(MIN_INSPECTOR_WIDTH, w)));
@@ -34,18 +38,25 @@ function clampDevWidth(w: number, inspectorW: number): number {
   return Math.round(Math.min(maxW, Math.max(MIN_DEV_WIDTH, w)));
 }
 
-function loadSavedLayout(): { dockHeight: number; inspectorWidth: number } {
+function loadSavedLayout(): {
+  dockHeight: number;
+  dockIsCustom: boolean;
+  inspectorWidth: number;
+} {
   try {
     const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<{
         dockHeight: number;
+        dockIsCustom: boolean;
         inspectorWidth: number;
       }>;
+      const dockIsCustom = parsed.dockIsCustom === true && typeof parsed.dockHeight === 'number';
       return {
-        dockHeight: clampDockHeight(
-          typeof parsed.dockHeight === 'number' ? parsed.dockHeight : DEFAULT_DOCK_HEIGHT,
-        ),
+        dockHeight: dockIsCustom
+          ? clampDockHeight(parsed.dockHeight!)
+          : defaultDockHeight(),
+        dockIsCustom,
         inspectorWidth: clampInspectorWidth(
           typeof parsed.inspectorWidth === 'number'
             ? parsed.inspectorWidth
@@ -57,7 +68,8 @@ function loadSavedLayout(): { dockHeight: number; inspectorWidth: number } {
     // Ignore storage failures
   }
   return {
-    dockHeight: clampDockHeight(DEFAULT_DOCK_HEIGHT),
+    dockHeight: defaultDockHeight(),
+    dockIsCustom: false,
     inspectorWidth: clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH),
   };
 }
@@ -71,6 +83,10 @@ export function App() {
 
   const initialLayout = useRef(loadSavedLayout());
   const [dockHeight, setDockHeight] = useState(initialLayout.current.dockHeight);
+  const [dockIsCustom, setDockIsCustom] = useState(initialLayout.current.dockIsCustom);
+  const dockIsCustomRef = useRef(dockIsCustom);
+  dockIsCustomRef.current = dockIsCustom;
+
   const [inspectorWidth, setInspectorWidth] = useState(
     initialLayout.current.inspectorWidth,
   );
@@ -86,17 +102,19 @@ export function App() {
     try {
       localStorage.setItem(
         LAYOUT_STORAGE_KEY,
-        JSON.stringify({ dockHeight, inspectorWidth }),
+        JSON.stringify({ dockHeight, dockIsCustom, inspectorWidth }),
       );
     } catch {
       // Ignore storage quota errors
     }
-  }, [dockHeight, inspectorWidth]);
+  }, [dockHeight, dockIsCustom, inspectorWidth]);
 
-  // Re-clamp pane dimensions whenever the browser window resizes
+  // Keep dock at 33% of window height by default (or clamped if user dragged it) on window resize
   useEffect(() => {
     const onResize = () => {
-      setDockHeight((h) => clampDockHeight(h));
+      setDockHeight((h) =>
+        dockIsCustomRef.current ? clampDockHeight(h) : defaultDockHeight(),
+      );
       setInspectorWidth((w) => clampInspectorWidth(w));
     };
     window.addEventListener('resize', onResize);
@@ -158,6 +176,7 @@ export function App() {
 
       const onMove = (ev: PointerEvent) => {
         const delta = startY - ev.clientY;
+        setDockIsCustom(true);
         setDockHeight(clampDockHeight(startH + delta));
       };
       const onUp = () => {
@@ -173,6 +192,11 @@ export function App() {
     },
     [dockHeight],
   );
+
+  const handleDockReset = useCallback(() => {
+    setDockIsCustom(false);
+    setDockHeight(defaultDockHeight());
+  }, []);
 
   const handleInspectorSplitterDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -239,57 +263,57 @@ export function App() {
       className={`studio-shell ${activeSplitter ? `is-resizing-${activeSplitter === 'dev' ? 'inspector' : activeSplitter}` : ''}`}
     >
       <TopBar onOpenExport={() => setExportOpen(true)} />
-      <main
-        className="studio-main"
-        style={{
-          gridTemplateColumns: mainGridColumns,
-        }}
-      >
-        <div className="studio-left">
+      <div className="studio-workspace">
+        <main
+          className="studio-main"
+          style={{
+            gridTemplateColumns: mainGridColumns,
+          }}
+        >
           <ViewportPane canvasRef={viewportCanvasRef} />
+          {devPanelOpen && (
+            <>
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize DCTL developer workbench"
+                title="Drag to resize DCTL Dev Workbench (double-click to reset)"
+                className={`splitter splitter-v ${activeSplitter === 'dev' ? 'is-dragging' : ''}`}
+                onPointerDown={handleDevSplitterDown}
+                onDoubleClick={() =>
+                  setDevWidth(clampDevWidth(DEFAULT_DEV_WIDTH, inspectorWidth))
+                }
+              />
+              <DctlDevPane />
+            </>
+          )}
           <div
             role="separator"
-            aria-orientation="horizontal"
-            aria-label="Resize bottom dock"
-            title="Drag to resize Node Graph & Scopes (double-click to reset)"
-            className={`splitter splitter-h ${activeSplitter === 'dock' ? 'is-dragging' : ''}`}
-            onPointerDown={handleDockSplitterDown}
-            onDoubleClick={() => setDockHeight(clampDockHeight(DEFAULT_DOCK_HEIGHT))}
+            aria-orientation="vertical"
+            aria-label="Resize inspector panel"
+            title="Drag to resize DCTL Inspector (double-click to reset)"
+            className={`splitter splitter-v ${activeSplitter === 'inspector' ? 'is-dragging' : ''}`}
+            onPointerDown={handleInspectorSplitterDown}
+            onDoubleClick={() =>
+              setInspectorWidth(clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH))
+            }
           />
-          <div className="studio-dock" style={{ height: `${dockHeight}px` }}>
-            <NodeGraphPane />
-            <ScopesPane canvasRef={scopeCanvasRef} />
-          </div>
-        </div>
-        {devPanelOpen && (
-          <>
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize DCTL developer workbench"
-              title="Drag to resize DCTL Dev Workbench (double-click to reset)"
-              className={`splitter splitter-v ${activeSplitter === 'dev' ? 'is-dragging' : ''}`}
-              onPointerDown={handleDevSplitterDown}
-              onDoubleClick={() =>
-                setDevWidth(clampDevWidth(DEFAULT_DEV_WIDTH, inspectorWidth))
-              }
-            />
-            <DctlDevPane />
-          </>
-        )}
+          <InspectorPane />
+        </main>
         <div
           role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize inspector panel"
-          title="Drag to resize DCTL Inspector (double-click to reset)"
-          className={`splitter splitter-v ${activeSplitter === 'inspector' ? 'is-dragging' : ''}`}
-          onPointerDown={handleInspectorSplitterDown}
-          onDoubleClick={() =>
-            setInspectorWidth(clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH))
-          }
+          aria-orientation="horizontal"
+          aria-label="Resize bottom dock"
+          title="Drag to resize Node Graph & Scopes (double-click to reset to 33%)"
+          className={`splitter splitter-h ${activeSplitter === 'dock' ? 'is-dragging' : ''}`}
+          onPointerDown={handleDockSplitterDown}
+          onDoubleClick={handleDockReset}
         />
-        <InspectorPane />
-      </main>
+        <div className="studio-dock" style={{ height: `${dockHeight}px` }}>
+          <NodeGraphPane />
+          <ScopesPane canvasRef={scopeCanvasRef} />
+        </div>
+      </div>
       <ExportModal open={exportOpen} onClose={() => setExportOpen(false)} />
     </div>
   );

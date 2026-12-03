@@ -138,7 +138,7 @@ test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
     // Capture screenshot of initial Studio UI (Calibration ACEScg still + Primera + OpenDRT + Parade Scope)
     await page.screenshot({ path: 'test-results/studio-initial.png' });
 
-    // Verify zero off-screen clipping of the lower dock (Node Graph & Scopes) across compact & desktop heights
+    // Verify full-width 33%-height bottom dock (Scopes extending to right edge, Inspector scrolling above dock)
     for (const size of [
       { width: 1280, height: 720 },
       { width: 1440, height: 900 },
@@ -148,17 +148,32 @@ test.describe('Primera Web — Real WebGPU End-to-End Pipeline', () => {
       const layout = await page.evaluate(() => {
         const dock = document.querySelector('.studio-dock')?.getBoundingClientRect();
         const vp = document.querySelector('.viewport-canvas-wrap')?.getBoundingClientRect();
-        const scopes = document.querySelector('.scopes-canvas-wrap')?.getBoundingClientRect();
+        const scopes = document.querySelector('.scopes-pane')?.getBoundingClientRect();
+        const scopesCanvas = document.querySelector('.scopes-canvas-wrap')?.getBoundingClientRect();
+        const insp = document.querySelector('.inspector-pane')?.getBoundingClientRect();
+        const inspBody = document.querySelector('.inspector-body');
         return {
+          innerW: window.innerWidth,
           innerH: window.innerHeight,
           dockBottom: dock?.bottom ?? 0,
+          dockTop: dock?.top ?? 0,
           dockHeight: dock?.height ?? 0,
           vpHeight: vp?.height ?? 0,
-          scopesHeight: scopes?.height ?? 0,
+          scopesRight: scopes?.right ?? 0,
+          scopesHeight: scopesCanvas?.height ?? 0,
+          inspBottom: insp?.bottom ?? 0,
+          inspScrollable: inspBody ? inspBody.scrollHeight > inspBody.clientHeight : false,
         };
       });
       expect(layout.dockBottom).toBeLessThanOrEqual(layout.innerH + 1);
-      expect(layout.dockHeight).toBeGreaterThanOrEqual(185);
+      // Dock defaults to 33% of browser window height
+      expect(layout.dockHeight).toBeGreaterThanOrEqual(Math.round(size.height * 0.33) - 4);
+      expect(layout.dockHeight).toBeLessThanOrEqual(Math.round(size.height * 0.33) + 4);
+      // Scopes panel extends all the way to the right edge of the browser window
+      expect(layout.scopesRight).toBeGreaterThanOrEqual(layout.innerW - 2);
+      // Inspector sits above the dock and scrolls vertically for overflow sliders
+      expect(layout.inspBottom).toBeLessThanOrEqual(layout.dockTop + 1);
+      expect(layout.inspScrollable).toBe(true);
       expect(layout.scopesHeight).toBeGreaterThanOrEqual(150);
       expect(layout.vpHeight).toBeGreaterThanOrEqual(200);
     }
