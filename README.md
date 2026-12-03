@@ -3,6 +3,9 @@
 Primera Web is a scene-referred, node-based color correction application for desktop web browsers.
 The application runs natively on WebGPU with 32-bit float (`rgba32float`) internal precision.
 You can open the live web application at [primera-web-lilac.vercel.app](https://primera-web-lilac.vercel.app).
+You can get the standalone Primera DCTLs for DaVinci Resolve at [primera.geoff-smith.net](https://primera.geoff-smith.net).
+The standalone Primera DCTLs use the `MIT` license.
+You can find more projects from the author at [github.com/geoffsmithBK](https://github.com/geoffsmithBK).
 
 ## Overview
 
@@ -125,4 +128,5 @@ npm run build
 ## License
 
 Primera Web is licensed under `GPL-3.0-only`. Refer to [LICENSE](LICENSE) for full terms.
-Bundled DCTL test fixtures keep their original upstream licenses in `packages/dctl-wgsl/fixtures/primera/LICENSE` and `packages/dctl-wgsl/fixtures/opendrt/LICENSE`.
+The standalone Primera DCTLs at [primera.geoff-smith.net](https://primera.geoff-smith.net) use the `MIT` license (refer to `packages/dctl-wgsl/fixtures/primera/LICENSE`).
+The bundled OpenDRT DCTL keeps its `GPL-3.0` license in `packages/dctl-wgsl/fixtures/opendrt/LICENSE`.
